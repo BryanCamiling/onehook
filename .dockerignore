@@ -3,5 +3,9 @@
 node_modules
 data
 test
+docs
+api
+supabase
+vercel.json
 .env
 *.md

@@ -1,7 +1,10 @@
 FROM node:22-alpine
 
 WORKDIR /app
-COPY package.json server.js ./
+COPY package.json package-lock.json ./
+# Only needed for Postgres storage (DATABASE_URL). SQLite mode uses nothing outside Node itself.
+RUN npm ci --omit=dev --no-audit --no-fund
+COPY server.js ./
 COPY src ./src
 COPY public ./public
 

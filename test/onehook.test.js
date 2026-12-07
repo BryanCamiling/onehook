@@ -1,16 +1,46 @@
+// Runs against SQLite by default. Set TEST_DATABASE_URL to run the same suite against Postgres.
+
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { randomBytes } from 'node:crypto';
 
 import { loadConfig } from '../src/config.js';
 import { createApp } from '../src/app.js';
+import { createNodeServer } from '../src/node.js';
+import { createWebHandler, resolveRoute } from '../src/web.js';
 import { isPrivateAddress, sendRequest, validateDestinationUrl } from '../src/net.js';
-import { buildTargetUrl, forwardableHeaders } from '../src/relay.js';
+import { buildTargetUrl, forwardableHeaders, storableHeaders } from '../src/relay.js';
 
 const PASSWORD = 'test-password';
+const PG_URL = process.env.TEST_DATABASE_URL || '';
+const schemas = [];
+
+// Each app gets its own Postgres schema so tests cannot see each other's rows.
+function testConfig(overrides = {}) {
+  const databaseSchema = `onehook_t_${randomBytes(5).toString('hex')}`;
+  if (PG_URL) schemas.push(databaseSchema);
+  return loadConfig({
+    serverless: false,
+    dataDir: ':memory:',
+    databaseUrl: PG_URL,
+    databaseSchema,
+    adminPassword: PASSWORD,
+    sessionSecret: '',
+    cronSecret: '',
+    allowPrivateDestinations: true,
+    trustProxy: false,
+    retryDelaysSec: [0],
+    workerIntervalMs: 20,
+    quiet: true,
+    publicBaseUrl: '',
+    ...overrides,
+  });
+}
 
 // A throwaway webhook receiver that records what it was sent.
-function startReceiver(respond = () => 200) {
+const receivers = [];
+function receiver(respond = () => 200) {
   const calls = [];
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -25,23 +55,17 @@ function startReceiver(respond = () => 200) {
   });
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
-      resolve({ calls, url: `http://127.0.0.1:${server.address().port}/hook`, close: () => server.close() });
+      const r = { calls, url: `http://127.0.0.1:${server.address().port}/hook`, close: () => server.close() };
+      receivers.push(r);
+      resolve(r);
     });
   });
 }
 
 async function startApp(overrides = {}) {
-  const app = createApp(loadConfig({
-    dataDir: ':memory:',
-    adminPassword: PASSWORD,
-    allowPrivateDestinations: true,
-    retryDelaysSec: [0],
-    workerIntervalMs: 20,
-    quiet: true,
-    publicBaseUrl: '',
-    ...overrides,
-  }));
-  const { port } = await app.listen(0, '127.0.0.1');
+  const app = await createApp(testConfig(overrides));
+  const node = createNodeServer(app);
+  const { port } = await node.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${port}`;
   let cookie = '';
   const api = async (method, path, body) => {
@@ -55,24 +79,29 @@ async function startApp(overrides = {}) {
     return { status: res.status, data: await res.json() };
   };
   const login = () => api('POST', '/api/login', { password: PASSWORD });
-  return { app, base, api, login };
+  return { app, base, api, login, close: () => node.close() };
 }
 
 let ctx;
-const receivers = [];
 before(async () => {
   ctx = await startApp();
   await ctx.login();
 });
 after(async () => {
-  await ctx.app.close();
+  await ctx.close();
   for (const r of receivers) r.close();
+  if (PG_URL && schemas.length) {
+    const { default: postgres } = await import('postgres');
+    const sql = postgres(PG_URL, { onnotice: false, max: 1 });
+    for (const schema of schemas) await sql.unsafe(`drop schema if exists "${schema}" cascade`);
+    await sql.end();
+  }
 });
-const receiver = async (respond) => {
-  const r = await startReceiver(respond);
-  receivers.push(r);
-  return r;
-};
+
+test(`storage backend under test: ${PG_URL ? 'postgres' : 'sqlite'}`, async () => {
+  const res = await fetch(`${ctx.base}/healthz`);
+  assert.deepEqual(await res.json(), { ok: true, storage: PG_URL ? 'postgres' : 'sqlite', mode: 'server' });
+});
 
 test('one call to the universal link reaches every row, byte for byte', async () => {
   const [a, b, c] = await Promise.all([receiver(), receiver(), receiver()]);
@@ -109,6 +138,30 @@ test('one call to the universal link reaches every row, byte for byte', async ()
   const { data } = await ctx.api('GET', `/api/hubs/${hub.id}/events`);
   assert.equal(data.events.length, 1);
   assert.deepEqual(data.events[0].deliveries.map((d) => d.status), ['delivered', 'delivered', 'delivered']);
+  assert.deepEqual(data.events[0].deliveries.map((d) => d.label).sort(), ['Company A', 'Company B', 'Company C']);
+
+  const detail = await ctx.api('GET', `/api/events/${ack.event_id}`);
+  assert.equal(detail.data.event.body.text, payload);
+  assert.equal(detail.data.event.headers['x-signature'], 'sha256=abc123');
+});
+
+test('binary bodies survive storage and delivery', async () => {
+  const chunks = [];
+  const server = http.createServer((req, res) => {
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => res.end('ok'));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const { data: { hub } } = await ctx.api('POST', '/api/hubs', { name: 'Binary' });
+    await ctx.api('POST', `/api/hubs/${hub.id}/destinations`, { label: 'Bin', url: `http://127.0.0.1:${server.address().port}/` });
+    const bytes = Buffer.from([0, 255, 1, 254, 0, 128, 10, 13, 0]);
+    await fetch(hub.url, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: bytes });
+    await ctx.app.relay.idle();
+    assert.deepEqual(Buffer.concat(chunks), bytes);
+  } finally {
+    server.close();
+  }
 });
 
 test('a failing row is retried without holding up the others', async () => {
@@ -139,7 +192,7 @@ test('gives up after the attempt limit, and a manual retry sends again', async (
   await ctx.app.relay.idle();
   assert.equal(down.calls.length, 5);
 
-  let { data } = await ctx.api('GET', `/api/hubs/${hub.id}/events`);
+  const { data } = await ctx.api('GET', `/api/hubs/${hub.id}/events`);
   const delivery = data.events[0].deliveries[0];
   assert.equal(delivery.status, 'failed');
   assert.equal(delivery.status_code, 503);
@@ -185,12 +238,18 @@ test('rows that are off are skipped; a paused link answers 503', async () => {
   assert.equal((await fetch(hub.url, { method: 'POST', body: 'x' })).status, 503);
 });
 
-test('regenerating the link kills the old one', async () => {
+test('regenerating the link kills the old one; deleting a link removes its history', async () => {
   const { data: { hub } } = await ctx.api('POST', '/api/hubs', { name: 'Rotate' });
   const { data } = await ctx.api('POST', `/api/hubs/${hub.id}/rotate`);
   assert.notEqual(data.hub.url, hub.url);
   assert.equal((await fetch(hub.url, { method: 'POST', body: 'x' })).status, 404);
-  assert.equal((await fetch(data.hub.url, { method: 'POST', body: 'x' })).status, 200);
+  const ack = await (await fetch(data.hub.url, { method: 'POST', body: 'x' })).json();
+  assert.equal(ack.ok, true);
+  await ctx.app.relay.idle();
+
+  assert.equal((await ctx.api('DELETE', `/api/hubs/${hub.id}`)).status, 200);
+  assert.equal((await ctx.api('GET', `/api/events/${ack.event_id}`)).status, 404);
+  assert.equal((await fetch(data.hub.url, { method: 'POST', body: 'x' })).status, 404);
 });
 
 test('the link refuses oversized bodies, loops and unknown tokens', async () => {
@@ -203,24 +262,25 @@ test('the link refuses oversized bodies, loops and unknown tokens', async () => 
     assert.equal((await fetch(`${small.base}/h/${'a'.repeat(32)}`, { method: 'POST', body: 'x' })).status, 404);
     assert.equal((await fetch(hub.url, { method: 'OPTIONS' })).status, 204);
   } finally {
-    await small.app.close();
+    await small.close();
   }
 });
 
-test('the dashboard API needs a signed-in session', async () => {
-  const anonymous = await fetch(`${ctx.base}/api/hubs`);
-  assert.equal(anonymous.status, 401);
-  const wrong = await fetch(`${ctx.base}/api/login`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: 'nope' }),
-  });
-  assert.equal(wrong.status, 401);
-  const forged = await fetch(`${ctx.base}/api/hubs`, { headers: { cookie: `onehook_session=${Date.now() + 99999}.forged` } });
-  assert.equal(forged.status, 401);
-  // A cross-site form post cannot send JSON, so it is refused before anything happens.
-  const form = await fetch(`${ctx.base}/api/login`, {
-    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `password=${PASSWORD}`,
-  });
-  assert.equal(form.status, 415);
+test('the dashboard API needs a signed-in session, and sign-in attempts are limited', async () => {
+  const fresh = await startApp();
+  try {
+    const post = (body, type = 'application/json') => fetch(`${fresh.base}/api/login`, { method: 'POST', headers: { 'content-type': type }, body });
+    assert.equal((await fetch(`${fresh.base}/api/hubs`)).status, 401);
+    const forged = await fetch(`${fresh.base}/api/hubs`, { headers: { cookie: `onehook_session=${Date.now() + 99999}.forged` } });
+    assert.equal(forged.status, 401);
+    // A cross-site form post cannot send JSON, so it is refused before anything happens.
+    assert.equal((await post(`password=${PASSWORD}`, 'application/x-www-form-urlencoded')).status, 415);
+    for (let i = 0; i < 8; i += 1) assert.equal((await post(JSON.stringify({ password: 'nope' }))).status, 401);
+    assert.equal((await post(JSON.stringify({ password: 'nope' }))).status, 401); // attempt 10
+    assert.equal((await post(JSON.stringify({ password: PASSWORD }))).status, 429, 'locked out, even with the right password');
+  } finally {
+    await fresh.close();
+  }
 });
 
 test('private network destinations are blocked unless explicitly allowed', async () => {
@@ -235,36 +295,15 @@ test('private network destinations are blocked unless explicitly allowed', async
     const ok = await strict.api('POST', `/api/hubs/${hub.id}/destinations`, { label: 'Good', url: 'https://example.com/webhook' });
     assert.equal(ok.status, 201);
   } finally {
-    await strict.app.close();
+    await strict.close();
   }
-});
-
-test('address and URL helpers', () => {
-  for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', '::', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1', '::ffff:7f00:1']) {
-    assert.equal(isPrivateAddress(ip), true, ip);
-  }
-  for (const ip of ['8.8.8.8', '1.1.1.1', '172.32.0.1', '2606:4700:4700::1111', '::ffff:8.8.8.8']) {
-    assert.equal(isPrivateAddress(ip), false, ip);
-  }
-  assert.equal(validateDestinationUrl('  https://example.com/a#frag '), 'https://example.com/a');
-  assert.equal(buildTargetUrl('https://example.com/a?key=1', 'b=2&b=3'), 'https://example.com/a?key=1&b=2&b=3');
-  assert.deepEqual(
-    forwardableHeaders({ Host: 'x', 'Content-Length': '3', 'X-Forwarded-For': '1.2.3.4', 'Stripe-Signature': 't=1', 'x-onehook-hops': '2' }),
-    { 'stripe-signature': 't=1' },
-  );
 });
 
 test('a hostname that resolves to a private address is refused at connection time', async () => {
   const target = await receiver();
   const viaName = target.url.replace('127.0.0.1', 'localhost');
-  await assert.rejects(
-    sendRequest({ url: viaName, method: 'POST', body: Buffer.from('x') }),
-    (err) => err.code === 'EPRIVATE',
-  );
-  await assert.rejects(
-    sendRequest({ url: target.url, method: 'POST', body: Buffer.from('x') }),
-    (err) => err.code === 'EPRIVATE',
-  );
+  await assert.rejects(sendRequest({ url: viaName, method: 'POST', body: Buffer.from('x') }), (err) => err.code === 'EPRIVATE');
+  await assert.rejects(sendRequest({ url: target.url, method: 'POST', body: Buffer.from('x') }), (err) => err.code === 'EPRIVATE');
   assert.equal(target.calls.length, 0);
   const allowed = await sendRequest({ url: target.url, method: 'POST', body: Buffer.from('x'), allowPrivate: true });
   assert.equal(allowed.status, 200);
@@ -282,4 +321,138 @@ test('a slow destination times out and is reported', async () => {
     slow.closeAllConnections();
     slow.close();
   }
+});
+
+test('two workers never take the same delivery, and stranded ones are put back', async () => {
+  const { db } = ctx.app;
+  const hub = await db.createHub('Claims');
+  const destinations = [];
+  for (let i = 0; i < 12; i += 1) destinations.push(await db.createDestination(hub.id, { label: `D${i}`, url: 'http://127.0.0.1:9/x' }));
+
+  const other = await createApp(testConfig({ databaseSchema: ctx.app.config.databaseSchema }));
+  try {
+    if (!PG_URL) return; // SQLite in memory is private to one process; the race only exists on a shared database
+    await ctx.app.relay.stop(); // keep the app's own worker away while we work the queue by hand
+    const event = await db.recordEvent({ hubId: hub.id, method: 'POST', query: '', headers: {}, body: null, contentType: '', sourceIp: '', isTest: false, destinations });
+    const [first, second] = await Promise.all([db.claimDue(8), other.db.claimDue(8)]);
+    const ids = [...first, ...second].map((d) => d.id);
+    assert.equal(ids.length, 12);
+    assert.equal(new Set(ids).size, 12, 'no delivery claimed twice');
+    assert.equal(await db.recoverStale(Date.now() - 60_000), 0, 'fresh claims are left alone');
+    assert.equal(await db.recoverStale(Date.now() + 1000), 12, 'overdue claims go back in the queue');
+    assert.equal((await db.claimDue(50)).length, 12);
+    assert.equal((await db.listDeliveriesForEvent(event)).length, 12);
+  } finally {
+    await other.close();
+  }
+});
+
+test('serverless: the same app behind a fetch handler, with retries on the scheduled tick', async () => {
+  const pending = [];
+  const handler = createWebHandler({
+    waitUntil: (promise) => pending.push(promise),
+    config: testConfig({ serverless: true, trustProxy: true, cronSecret: 'tick-secret', retryDelaysSec: [1] }),
+  });
+  const settle = async () => { while (pending.length) await pending.shift(); };
+  const origin = 'https://onehook.example';
+  let cookie = '';
+  const call = async (method, path, body, headers = {}) => {
+    const res = await handler(new Request(origin + path, {
+      method,
+      headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...(cookie ? { cookie } : {}), 'x-real-ip': '203.0.113.9', ...headers },
+      body: body ? JSON.stringify(body) : undefined,
+    }));
+    const setCookie = res.headers.get('set-cookie');
+    if (setCookie) cookie = setCookie.split(';')[0];
+    return { status: res.status, data: res.status === 204 ? null : await res.json() };
+  };
+
+  try {
+    // Routes arrive the way vercel.json rewrites them.
+    assert.deepEqual((await call('GET', '/api/index?__route=health')).data, { ok: true, storage: PG_URL ? 'postgres' : 'sqlite', mode: 'serverless' });
+    assert.equal((await call('GET', '/api/index?__route=api&__path=hubs')).status, 401);
+    const login = await call('POST', '/api/index?__route=api&__path=login', { password: PASSWORD });
+    assert.equal(login.status, 200);
+    assert.match(cookie, /^onehook_session=/);
+
+    const steady = await receiver();
+    const flaky = await receiver((_call, n) => (n < 2 ? 500 : 200));
+    const { data: { hub } } = await call('POST', '/api/index?__route=api&__path=hubs', { name: 'Serverless' });
+    assert.match(hub.url, /^https:\/\/onehook\.example\/h\//);
+    for (const [label, r] of [['Steady', steady], ['Flaky', flaky]]) {
+      const added = await call('POST', `/api/index?__route=api&__path=hubs/${hub.id}/destinations`, { label, url: r.url });
+      assert.equal(added.status, 201);
+    }
+    const token = hub.url.split('/h/')[1];
+
+    const ack = await call('POST', `/api/index?__route=hook&__token=${token}&source=ad%20form&a=1+2`, { lead: 'Sam' }, { 'x-vercel-oidc-token': 'secret-platform-token', 'x-vercel-signature': 'keep-me' });
+    assert.equal(ack.status, 200);
+    assert.equal(ack.data.destinations, 2);
+    await settle();
+
+    assert.equal(steady.calls.length, 1);
+    assert.equal(steady.calls[0].url, '/hook?source=ad%20form&a=1+2', 'routing parameters and the token are stripped, the rest is untouched');
+    assert.equal(steady.calls[0].body, '{"lead":"Sam"}');
+    assert.equal(steady.calls[0].headers['x-vercel-oidc-token'], undefined, 'platform credentials are not forwarded');
+    assert.equal(steady.calls[0].headers['x-vercel-signature'], 'keep-me');
+    assert.equal(flaky.calls.length, 1, 'the retry waits for the next tick');
+
+    const detail = await call('GET', `/api/index?__route=api&__path=events/${ack.data.event_id}`);
+    assert.equal(detail.data.event.headers['x-vercel-oidc-token'], undefined, 'platform credentials are not stored');
+    assert.equal(detail.data.event.source_ip, '203.0.113.9');
+
+    await new Promise((r) => setTimeout(r, 1100));
+    assert.equal((await call('POST', '/api/index?__route=api&__path=cron/tick')).status, 401);
+    assert.equal((await call('POST', '/api/index?__route=api&__path=cron/tick', null, { authorization: 'Bearer wrong' })).status, 401);
+    const tick = await call('POST', '/api/index?__route=api&__path=cron/tick', null, { authorization: 'Bearer tick-secret' });
+    assert.equal(tick.status, 202);
+    await settle();
+    assert.equal(flaky.calls.length, 2);
+    assert.equal(steady.calls.length, 1);
+
+    // The plain paths work too, for platforms that pass the original URL through.
+    const direct = await call('POST', `/h/${token}`, { lead: 'Direct' });
+    assert.equal(direct.status, 200);
+    await settle();
+    assert.equal(steady.calls.length, 2);
+    assert.equal(steady.calls[1].url, '/hook');
+  } finally {
+    await settle();
+    await (await handler.app()).close();
+  }
+});
+
+test('serverless: sign-in is refused until a password is configured', async () => {
+  const handler = createWebHandler({ config: testConfig({ serverless: true, adminPassword: '' }) });
+  try {
+    const res = await handler(new Request('https://onehook.example/api/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"password":""}',
+    }));
+    assert.equal(res.status, 503);
+    assert.match((await res.json()).error, /ADMIN_PASSWORD/);
+  } finally {
+    await (await handler.app()).close();
+  }
+});
+
+test('address, URL and routing helpers', () => {
+  for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', '::', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1', '::ffff:7f00:1']) {
+    assert.equal(isPrivateAddress(ip), true, ip);
+  }
+  for (const ip of ['8.8.8.8', '1.1.1.1', '172.32.0.1', '2606:4700:4700::1111', '::ffff:8.8.8.8']) {
+    assert.equal(isPrivateAddress(ip), false, ip);
+  }
+  assert.equal(validateDestinationUrl('  https://example.com/a#frag '), 'https://example.com/a');
+  assert.equal(buildTargetUrl('https://example.com/a?key=1', 'b=2&b=3'), 'https://example.com/a?key=1&b=2&b=3');
+  assert.deepEqual(
+    forwardableHeaders({ Host: 'x', 'Content-Length': '3', 'X-Forwarded-For': '1.2.3.4', 'Stripe-Signature': 't=1', 'x-onehook-hops': '2', 'x-vercel-id': 'abc', 'cf-webhook-auth': 'k' }),
+    { 'stripe-signature': 't=1', 'cf-webhook-auth': 'k' },
+  );
+  assert.deepEqual(storableHeaders({ 'x-onehook-hops': '2', 'x-vercel-oidc-token': 't', 'content-type': 'text/plain' }), { 'content-type': 'text/plain', 'x-onehook-hops': '2' });
+
+  const route = (u) => resolveRoute(new URL(u, 'https://x.test'));
+  assert.deepEqual(route('/h/abc?x=1'), { path: '/h/abc', search: '?x=1' });
+  assert.deepEqual(route('/api/index?__route=hook&__token=abc&x=1&token=abc'), { path: '/h/abc', search: '?x=1' });
+  assert.deepEqual(route('/api/index?__route=api&__path=hubs/1/events'), { path: '/api/hubs/1/events', search: '' });
+  assert.deepEqual(route('/api/index?__route=health'), { path: '/healthz', search: '' });
 });

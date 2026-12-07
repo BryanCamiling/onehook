@@ -1,0 +1,256 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { newId, newToken } from './ids.js';
+
+const SCHEMA = `
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hubs (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  token TEXT NOT NULL UNIQUE,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS destinations (
+  id TEXT PRIMARY KEY,
+  hub_id TEXT NOT NULL REFERENCES hubs(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_destinations_hub ON destinations(hub_id, position);
+
+CREATE TABLE IF NOT EXISTS events (
+  id TEXT PRIMARY KEY,
+  hub_id TEXT NOT NULL REFERENCES hubs(id) ON DELETE CASCADE,
+  method TEXT NOT NULL,
+  query TEXT NOT NULL DEFAULT '',
+  headers TEXT NOT NULL DEFAULT '{}',
+  body BLOB,
+  body_size INTEGER NOT NULL DEFAULT 0,
+  content_type TEXT NOT NULL DEFAULT '',
+  source_ip TEXT NOT NULL DEFAULT '',
+  is_test INTEGER NOT NULL DEFAULT 0,
+  received_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_hub ON events(hub_id, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_events_received ON events(received_at);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+  id TEXT PRIMARY KEY,
+  event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  destination_id TEXT,
+  destination_label TEXT NOT NULL DEFAULT '',
+  destination_url TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  status_code INTEGER,
+  error TEXT,
+  response_snippet TEXT,
+  duration_ms INTEGER,
+  next_attempt_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deliveries_event ON deliveries(event_id);
+CREATE INDEX IF NOT EXISTS idx_deliveries_due ON deliveries(status, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS login_attempts (
+  ip TEXT PRIMARY KEY,
+  count INTEGER NOT NULL,
+  reset_at INTEGER NOT NULL
+);
+`;
+
+export function openSqlite(config) {
+  let file = ':memory:';
+  if (config.dataDir !== ':memory:') {
+    mkdirSync(config.dataDir, { recursive: true });
+    file = join(config.dataDir, 'onehook.db');
+  }
+  const sql = new DatabaseSync(file);
+  sql.exec(SCHEMA);
+
+  const q = (text) => sql.prepare(text);
+  const now = () => Date.now();
+
+  const stmts = {
+    getSetting: q('SELECT value FROM settings WHERE key = ?'),
+    setSetting: q('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
+    setSettingIfAbsent: q('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING'),
+
+    listHubs: q(`SELECT h.*,
+        (SELECT COUNT(*) FROM destinations d WHERE d.hub_id = h.id) AS destination_count,
+        (SELECT MAX(received_at) FROM events e WHERE e.hub_id = h.id) AS last_event_at
+      FROM hubs h ORDER BY h.created_at ASC`),
+    getHub: q('SELECT * FROM hubs WHERE id = ?'),
+    getHubByToken: q('SELECT * FROM hubs WHERE token = ?'),
+    insertHub: q('INSERT INTO hubs (id, name, token, enabled, created_at) VALUES (?, ?, ?, 1, ?)'),
+    updateHub: q('UPDATE hubs SET name = ?, enabled = ? WHERE id = ?'),
+    rotateHub: q('UPDATE hubs SET token = ? WHERE id = ?'),
+    deleteHub: q('DELETE FROM hubs WHERE id = ?'),
+
+    listDestinations: q('SELECT * FROM destinations WHERE hub_id = ? ORDER BY position ASC, created_at ASC'),
+    getDestination: q('SELECT * FROM destinations WHERE id = ?'),
+    countDestinations: q('SELECT COUNT(*) AS n FROM destinations WHERE hub_id = ?'),
+    insertDestination: q(`INSERT INTO destinations (id, hub_id, label, url, enabled, position, created_at)
+      VALUES (?, ?, ?, ?, 1, (SELECT COALESCE(MAX(position), 0) + 1 FROM destinations WHERE hub_id = ?), ?)`),
+    updateDestination: q('UPDATE destinations SET label = ?, url = ?, enabled = ? WHERE id = ?'),
+    deleteDestination: q('DELETE FROM destinations WHERE id = ?'),
+
+    insertEvent: q(`INSERT INTO events (id, hub_id, method, query, headers, body, body_size, content_type, source_ip, is_test, received_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+    getEvent: q('SELECT * FROM events WHERE id = ?'),
+    listEvents: q(`SELECT id, hub_id, method, query, body_size, content_type, source_ip, is_test, received_at
+      FROM events WHERE hub_id = ? ORDER BY received_at DESC LIMIT ?`),
+    pruneEvents: q('DELETE FROM events WHERE received_at < ?'),
+    pruneLogins: q('DELETE FROM login_attempts WHERE reset_at < ?'),
+
+    insertDelivery: q(`INSERT INTO deliveries (id, event_id, destination_id, destination_label, destination_url, status, attempts, next_attempt_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)`),
+    getDelivery: q('SELECT * FROM deliveries WHERE id = ?'),
+    listDeliveriesForEvent: q('SELECT * FROM deliveries WHERE event_id = ? ORDER BY created_at ASC, rowid ASC'),
+    dueDeliveries: q(`SELECT * FROM deliveries WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at ASC LIMIT ?`),
+    claimDelivery: q(`UPDATE deliveries SET status = 'sending', updated_at = ? WHERE id = ? AND status = 'pending'`),
+    finishDelivery: q(`UPDATE deliveries SET status = ?, attempts = ?, status_code = ?, error = ?, response_snippet = ?, duration_ms = ?,
+      next_attempt_at = ?, destination_label = ?, destination_url = ?, updated_at = ? WHERE id = ?`),
+    requeueDelivery: q(`UPDATE deliveries SET status = 'pending', next_attempt_at = ?, updated_at = ? WHERE id = ? AND status != 'sending'`),
+    recoverStale: q(`UPDATE deliveries SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND updated_at <= ?`),
+
+    loginAttempt: q(`INSERT INTO login_attempts AS la (ip, count, reset_at) VALUES (?, 1, ?)
+      ON CONFLICT(ip) DO UPDATE SET
+        count = CASE WHEN la.reset_at < ? THEN 1 ELSE la.count + 1 END,
+        reset_at = CASE WHEN la.reset_at < ? THEN excluded.reset_at ELSE la.reset_at END
+      RETURNING count`),
+    clearLogin: q('DELETE FROM login_attempts WHERE ip = ?'),
+  };
+
+  const transaction = (fn) => {
+    sql.exec('BEGIN IMMEDIATE');
+    try {
+      const out = fn();
+      sql.exec('COMMIT');
+      return out;
+    } catch (err) {
+      sql.exec('ROLLBACK');
+      throw err;
+    }
+  };
+
+  const sync = {
+    close: () => sql.close(),
+
+    getSetting: (key) => stmts.getSetting.get(key)?.value ?? null,
+    setSetting: (key, value) => void stmts.setSetting.run(key, String(value)),
+    // Stores the value only if the key is new, and returns whatever is stored.
+    setSettingIfAbsent(key, value) {
+      stmts.setSettingIfAbsent.run(key, String(value));
+      return stmts.getSetting.get(key).value;
+    },
+
+    listHubs: () => stmts.listHubs.all(),
+    getHub: (id) => stmts.getHub.get(id) ?? null,
+    getHubByToken: (token) => stmts.getHubByToken.get(token) ?? null,
+    createHub(name) {
+      const id = newId();
+      stmts.insertHub.run(id, name, newToken(), now());
+      return stmts.getHub.get(id);
+    },
+    updateHub(id, { name, enabled }) {
+      stmts.updateHub.run(name, enabled ? 1 : 0, id);
+      return stmts.getHub.get(id);
+    },
+    rotateHubToken(id) {
+      stmts.rotateHub.run(newToken(), id);
+      return stmts.getHub.get(id);
+    },
+    deleteHub: (id) => void stmts.deleteHub.run(id),
+
+    listDestinations: (hubId) => stmts.listDestinations.all(hubId),
+    getDestination: (id) => stmts.getDestination.get(id) ?? null,
+    countDestinations: (hubId) => stmts.countDestinations.get(hubId).n,
+    createDestination(hubId, { label, url }) {
+      const id = newId();
+      stmts.insertDestination.run(id, hubId, label, url, hubId, now());
+      return stmts.getDestination.get(id);
+    },
+    updateDestination(id, { label, url, enabled }) {
+      stmts.updateDestination.run(label, url, enabled ? 1 : 0, id);
+      return stmts.getDestination.get(id);
+    },
+    deleteDestination: (id) => void stmts.deleteDestination.run(id),
+
+    // Stores the incoming call and one pending delivery per destination, atomically.
+    recordEvent({ hubId, method, query, headers, body, contentType, sourceIp, isTest, destinations }) {
+      const eventId = newId();
+      const t = now();
+      transaction(() => {
+        stmts.insertEvent.run(
+          eventId, hubId, method, query, JSON.stringify(headers),
+          body && body.length ? body : null, body ? body.length : 0,
+          contentType, sourceIp, isTest ? 1 : 0, t,
+        );
+        for (const d of destinations) {
+          stmts.insertDelivery.run(newId(), eventId, d.id, d.label, d.url, t, t, t);
+        }
+      });
+      return eventId;
+    },
+    getEvent: (id) => stmts.getEvent.get(id) ?? null,
+    listEvents: (hubId, limit) => stmts.listEvents.all(hubId, limit),
+    pruneEventsBefore: (ts) => stmts.pruneEvents.run(ts).changes,
+    pruneLoginAttempts: () => void stmts.pruneLogins.run(now()),
+
+    getDelivery: (id) => stmts.getDelivery.get(id) ?? null,
+    listDeliveriesForEvent: (eventId) => stmts.listDeliveriesForEvent.all(eventId),
+    listDeliveriesForEvents(eventIds) {
+      if (eventIds.length === 0) return [];
+      const marks = eventIds.map(() => '?').join(', ');
+      return sql.prepare(`SELECT * FROM deliveries WHERE event_id IN (${marks}) ORDER BY created_at ASC, rowid ASC`).all(...eventIds);
+    },
+    // Takes up to `limit` due deliveries and marks them as being sent, in one step.
+    claimDue(limit) {
+      return transaction(() => {
+        const t = now();
+        const claimed = [];
+        for (const row of stmts.dueDeliveries.all(t, limit)) {
+          if (stmts.claimDelivery.run(t, row.id).changes === 1) claimed.push({ ...row, status: 'sending' });
+        }
+        return claimed;
+      });
+    },
+    hasDue: () => stmts.dueDeliveries.all(now(), 1).length > 0,
+    finishDelivery(id, r) {
+      stmts.finishDelivery.run(
+        r.status, r.attempts, r.statusCode ?? null, r.error ?? null, r.responseSnippet ?? null,
+        r.durationMs ?? null, r.nextAttemptAt ?? null, r.label, r.url, now(), id,
+      );
+    },
+    requeueDelivery: (id) => stmts.requeueDelivery.run(now(), now(), id).changes === 1,
+    // Puts back deliveries left as "sending" by a process that died mid-flight.
+    recoverStale: (cutoff) => stmts.recoverStale.run(now(), cutoff).changes,
+
+    // Counts a sign-in attempt and returns how many this address has made in the window.
+    loginAttempt(ip, windowMs) {
+      const t = now();
+      return stmts.loginAttempt.get(ip, t + windowMs, t, t).count;
+    },
+    clearLoginAttempts: (ip) => void stmts.clearLogin.run(ip),
+  };
+
+  // Same shape as the Postgres backend: every call returns a promise.
+  const api = Object.fromEntries(Object.entries(sync).map(([name, fn]) => [name, async (...args) => fn(...args)]));
+  api.kind = 'sqlite';
+  return api;
+}

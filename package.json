@@ -1,6 +1,6 @@
 {
   "name": "onehook",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "One universal webhook link that fans every call out to many company webhooks.",
   "license": "MIT",
   "type": "module",
@@ -13,6 +13,16 @@
     "dev": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env --watch server.js",
     "test": "node --disable-warning=ExperimentalWarning --test"
   },
-  "keywords": ["webhook", "fan-out", "relay", "self-hosted"],
-  "dependencies": {}
+  "keywords": [
+    "webhook",
+    "fan-out",
+    "relay",
+    "self-hosted",
+    "vercel",
+    "supabase"
+  ],
+  "optionalDependencies": {
+    "@vercel/functions": "^3.12.1",
+    "postgres": "^4.2.0"
+  }
 }

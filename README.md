@@ -15,20 +15,30 @@ sender ──▶ your OneHook link ─┼─ row 2  Company B   https://b.exampl
 ## What it does
 
 - **One link, many rows.** Create a link, add as many company webhooks as you need, switch any row on or off.
-- **Passes the call on untouched.** Same method, same body byte for byte, same content type and custom headers. Signature headers (Stripe, GitHub, HubSpot and so on) still verify at the far end.
+- **Passes the call on untouched.** Same method, same body byte for byte, same query string, content type and custom headers. Signature headers (Stripe, GitHub, HubSpot and so on) still verify at the far end.
 - **Answers the sender straight away**, then delivers in the background, so one slow company never holds up the others.
-- **Retries by itself.** A row that is down or answers 5xx/429 is retried on a growing delay (10s, 1 min, 5 min, 30 min by default). Pending deliveries are stored on disk and survive a restart.
+- **Retries by itself.** A row that is down or answers 5xx/429 is retried on a growing delay (10s, 1 min, 5 min, 30 min by default). Pending deliveries are stored in the database and survive a restart.
 - **Shows what happened.** Each call lists every row with delivered, retrying or failed, the status code and the error. Any delivery can be sent again by hand.
 - **Send a test call** from the dashboard to check a new row.
 - **Several links.** Run separate links for separate groups of companies.
-- **No dependencies.** Plain Node.js with its built-in SQLite. No `npm install`, no build step.
 
-## Run it
+## Two ways to run it
 
-Needs Node.js 22.13 or newer.
+| | Your own server | Vercel + Supabase |
+| --- | --- | --- |
+| Runs as | one long-lived Node process | a Vercel Function, woken by each call |
+| Stores data in | a local SQLite file, or Postgres | Supabase Postgres |
+| Retries are sent by | a built-in worker, on time to the second | a once-a-minute tick scheduled in Supabase |
+| Needs | Node 22.13+ and nothing else | a Vercel project and a Supabase project |
+
+It is the same code and the same dashboard either way.
+
+## Run it on your own server
+
+Needs Node.js 22.13 or newer. With the default SQLite storage there is nothing to install.
 
 ```bash
-git clone <your-repo-url> onehook
+git clone https://github.com/creativeisaac-co/onehook.git
 cd onehook
 cp .env.example .env      # set ADMIN_PASSWORD
 npm start
@@ -37,6 +47,8 @@ npm start
 Open http://localhost:3000, sign in, create a link and add your rows.
 
 If you leave `ADMIN_PASSWORD` empty, OneHook generates one and prints it in the terminal on start.
+
+To store data in Postgres instead of a file, run `npm install` once and set `DATABASE_URL`. The tables are created for you.
 
 ### With Docker
 
@@ -49,16 +61,40 @@ Data is kept in the `onehook-data` volume.
 
 ### Putting it on the internet
 
-Webhook senders need a public HTTPS address. OneHook is a single long-running process with one data folder, so it runs on anything that keeps a Node process alive and gives it a persistent disk: a small VPS, Railway, Render, Fly.io, or your own server behind Caddy or nginx.
-
-Set these two when it sits behind a proxy or platform:
+Webhook senders need a public HTTPS address. Any host that keeps a Node process alive and gives it a persistent disk will do: a small VPS, Railway, Render, Fly.io, or your own server behind Caddy or nginx. Set these two when it sits behind a proxy or platform:
 
 ```
 PUBLIC_BASE_URL=https://hooks.yourdomain.com
 TRUST_PROXY=true
 ```
 
-It is not built for serverless platforms that freeze the process between requests (Vercel functions, for example): retries need a process that stays up, and the database is a local file.
+## Run it on Vercel + Supabase
+
+1. **Create a Supabase project.** Open its Connect dialog and copy the **Transaction pooler** connection string (the one on port 6543), with your database password filled in.
+2. **Import this repository into Vercel.** No build settings are needed; `vercel.json` covers it.
+3. **Add three environment variables** in the Vercel project:
+
+   | Variable | Value |
+   | --- | --- |
+   | `DATABASE_URL` | the Supabase connection string from step 1 |
+   | `ADMIN_PASSWORD` | the password you will sign in to the dashboard with |
+   | `CRON_SECRET` | a long random value, for example from `openssl rand -hex 32` |
+
+4. **Deploy**, then open your production address and sign in. The first request creates OneHook's tables.
+5. **Schedule the tick.** Open `supabase/schedule.sql`, replace the two placeholders with your production address and your `CRON_SECRET`, and run it once in the Supabase SQL editor.
+
+Step 5 matters. A Vercel Function only runs when something calls it. The first delivery attempt goes out right after each call arrives, but retries and history clean-up happen on the tick. Without it, a failed delivery stays "retrying" until the next incoming call wakes the function.
+
+Things that differ from the server version:
+
+- **Retry timing rounds up to the next minute.** A retry due in 10 seconds goes out on the following tick.
+- **Use your production address as the link.** Preview deployments usually sit behind Vercel's own sign-in, so outside senders cannot reach them.
+- **Each invocation works for up to 60 seconds** (`maxDuration` in `vercel.json`). Whatever is left is picked up by the next tick.
+- **The dashboard refreshes its call log every few seconds while it is open**, and each refresh is a function call. Close the tab when you are not watching.
+
+### What it creates in Supabase
+
+Six small tables in their own schema, `onehook`, kept out of `public` so Supabase's auto-generated API does not expose them. Row level security is switched on for every table with no policies, and the `anon` and `authenticated` roles have no access to the schema. Only the database connection in `DATABASE_URL` can read or write them.
 
 ## Using the link
 
@@ -81,7 +117,7 @@ Details:
 - `POST`, `PUT`, `PATCH`, `DELETE` and `GET` are passed on. `HEAD` and `OPTIONS` are answered by OneHook itself.
 - Query parameters on your link are added to each row's URL.
 - Each forwarded call carries `X-OneHook-Event-Id`, `X-OneHook-Delivery-Id` and `X-OneHook-Attempt`. A company can use the event id to ignore a duplicate if a retry arrives twice.
-- Cookies and connection headers (`Host`, `X-Forwarded-For` and so on) are not passed on.
+- Cookies, connection headers (`Host`, `X-Forwarded-For` and so on) and headers added by the hosting platform are not passed on or stored.
 - A row counts as delivered on any 2xx answer. 4xx answers and redirects are marked failed and not retried, because sending the same thing again will not fix them.
 
 ### What it cannot do
@@ -96,11 +132,14 @@ All settings are environment variables. `.env.example` lists them with defaults.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `ADMIN_PASSWORD` | generated | Dashboard password |
-| `PORT` | `3000` | Port to listen on |
-| `DATA_DIR` | `./data` | Where the database file lives |
+| `ADMIN_PASSWORD` | generated on a server, required on Vercel | Dashboard password |
+| `DATABASE_URL` | empty | Postgres connection string. Empty means a local SQLite file |
+| `DATABASE_SCHEMA` | `onehook` | Postgres schema that holds the tables |
+| `CRON_SECRET` | empty | Protects `/api/cron/tick`. Required on Vercel |
+| `PORT` | `3000` | Port to listen on (server) |
+| `DATA_DIR` | `./data` | Where the SQLite file lives (server) |
 | `PUBLIC_BASE_URL` | from the request | Address used when showing your link |
-| `TRUST_PROXY` | `false` | Read the client address and protocol from `X-Forwarded-*` |
+| `TRUST_PROXY` | `false`, always on for Vercel | Read the client address and protocol from `X-Forwarded-*` |
 | `ALLOW_PRIVATE_DESTINATIONS` | `false` | Allow rows that point at localhost or private networks |
 | `MAX_BODY_BYTES` | `1048576` | Largest call accepted (1 MB) |
 | `DELIVERY_TIMEOUT_MS` | `15000` | How long to wait for a company to answer |
@@ -115,26 +154,38 @@ All settings are environment variables. `.env.example` lists them with defaults.
 
 - **The link is the key.** Anyone who has it can send calls through it. If it leaks, press Regenerate and the old one stops working.
 - **Private networks are blocked.** Rows cannot point at localhost, private IP ranges or cloud metadata addresses, and the check is repeated on the address actually connected to, so a hostname cannot be swapped after it is saved. Redirects are never followed.
-- **Call history holds real payloads.** Bodies and headers are stored for `RETENTION_DAYS` so retries and the log work. Keep the data folder private and the retention short if the payloads are sensitive. `Authorization` and API-key headers are hidden in the dashboard but are stored, because they have to be passed on.
+- **Call history holds real payloads.** Bodies and headers are stored for `RETENTION_DAYS` so retries and the log work. Keep the database private and the retention short if the payloads are sensitive. `Authorization` and API-key headers are hidden in the dashboard but are stored, because they have to be passed on.
 - **Serve the dashboard over HTTPS** in production. The session cookie is HttpOnly and SameSite=Strict, and is marked Secure when the request arrives over HTTPS.
 - Sign-in is limited to 10 attempts per address per 15 minutes.
+- On Vercel, `/api/cron/tick` only answers to the `CRON_SECRET` bearer token.
 
 ## Development
 
 ```bash
 npm run dev     # restarts on file changes
-npm test        # runs the test suite against local throwaway receivers
+npm test        # the full suite on SQLite, against local throwaway receivers
+
+# the same suite on Postgres, including the serverless handler
+npm install
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres npm test
 ```
 
 ```
-server.js         starts the app
-src/config.js     environment settings
-src/db.js         SQLite schema and queries
-src/net.js        outbound requests and the private-network guard
-src/relay.js      delivery worker and retries
-src/app.js        the link endpoint, dashboard API and static files
-public/           the dashboard (plain HTML, CSS and JavaScript)
-test/             end-to-end tests
+server.js             starts the long-running server
+api/index.js          Vercel entry point
+vercel.json           Vercel routing and headers
+supabase/schedule.sql the once-a-minute tick for Vercel deployments
+src/config.js         environment settings
+src/app.js            the link endpoint and dashboard API, independent of the host
+src/node.js           adapter: Node HTTP server and static files
+src/web.js            adapter: fetch-style functions (Vercel)
+src/relay.js          delivery and retries
+src/net.js            outbound requests and the private-network guard
+src/db.js             picks the storage backend
+src/db-sqlite.js      SQLite storage
+src/db-postgres.js    Postgres storage
+public/               the dashboard (plain HTML, CSS and JavaScript)
+test/                 end-to-end tests
 ```
 
 ## Ideas for later
@@ -142,7 +193,6 @@ test/             end-to-end tests
 - Signing forwarded calls with a per-row secret
 - Per-row filters and payload templates
 - Separate accounts per company
-- Postgres storage for multi-instance setups
 
 ## License
 

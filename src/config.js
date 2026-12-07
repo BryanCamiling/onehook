@@ -10,17 +10,26 @@ const bool = (value, fallback = false) =>
 
 export function loadConfig(overrides = {}) {
   const env = process.env;
+  // Serverless mode: no background timers. Work is done during requests and on a scheduled tick.
+  const serverless = overrides.serverless ?? bool(env.SERVERLESS, Boolean(env.VERCEL));
   const config = {
     port: int(env.PORT, 3000),
     host: env.HOST || '0.0.0.0',
+    serverless,
+    // Postgres connection string. Leave empty to use a local SQLite file instead.
+    databaseUrl: env.DATABASE_URL || env.POSTGRES_URL || '',
+    databaseSchema: env.DATABASE_SCHEMA || 'onehook',
+    databaseSsl: (env.DATABASE_SSL || '').toLowerCase(), // '', 'true' or 'false'
     dataDir: env.DATA_DIR || './data',
-    // Password for the dashboard. If empty, one is generated and printed at startup.
+    // Password for the dashboard. On a server, one is generated and printed at startup if empty.
     adminPassword: env.ADMIN_PASSWORD || '',
     sessionSecret: env.SESSION_SECRET || '',
+    // Shared secret for the scheduled tick endpoint (/api/cron/tick). Required in serverless mode.
+    cronSecret: env.CRON_SECRET || '',
     // e.g. https://hooks.example.com — used to build the universal link shown in the dashboard.
     publicBaseUrl: (env.PUBLIC_BASE_URL || '').replace(/\/+$/, ''),
     // Set to true when running behind a reverse proxy (Caddy, nginx, Cloudflare, Railway...).
-    trustProxy: bool(env.TRUST_PROXY, false),
+    trustProxy: bool(env.TRUST_PROXY, serverless),
     // Destinations on private networks (localhost, 10.x, 192.168.x, cloud metadata...) are blocked by default.
     allowPrivateDestinations: bool(env.ALLOW_PRIVATE_DESTINATIONS, false),
     maxBodyBytes: int(env.MAX_BODY_BYTES, 1024 * 1024),
@@ -34,6 +43,8 @@ export function loadConfig(overrides = {}) {
       .split(',')
       .map((s) => Number.parseInt(s.trim(), 10))
       .filter((n) => Number.isFinite(n) && n >= 0),
+    // Serverless only: how long one invocation may keep delivering before handing over to the next tick.
+    drainBudgetMs: int(env.DRAIN_BUDGET_MS, 45000),
     workerIntervalMs: 1000,
     quiet: false,
     ...overrides,
