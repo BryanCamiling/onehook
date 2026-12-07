@@ -1,0 +1,16 @@
+services:
+  onehook:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file:
+      - .env
+    environment:
+      PORT: "3000"
+      DATA_DIR: /data
+    volumes:
+      - onehook-data:/data
+
+volumes:
+  onehook-data:
