@@ -71,6 +71,7 @@ create table if not exists "${s}".deliveries (
 create index if not exists deliveries_event_idx on "${s}".deliveries (event_id);
 create index if not exists deliveries_due_idx on "${s}".deliveries (next_attempt_at) where status = 'pending';
 create index if not exists deliveries_sending_idx on "${s}".deliveries (updated_at) where status = 'sending';
+create index if not exists deliveries_destination_idx on "${s}".deliveries (destination_id, updated_at);
 
 create table if not exists "${s}".login_attempts (
   ip text primary key,
@@ -131,8 +132,12 @@ export async function openPostgres(config) {
   const first = (rows) => rows[0] ?? null;
 
   // Create the tables on first use. One cheap lookup on later starts.
-  const [{ present }] = await sql`select to_regclass(${`"${schema}".login_attempts`}) is not null as present`;
+  const [{ present, current }] = await sql`
+    select to_regclass(${`"${schema}".login_attempts`}) is not null as present,
+           to_regclass(${`"${schema}".deliveries_destination_idx`}) is not null as current`;
   if (!present) await sql.unsafe(schemaSql(schema));
+  // Installs from before 0.3 lack this index. Adding it is safe to repeat.
+  else if (!current) await sql.unsafe(`create index if not exists deliveries_destination_idx on "${schema}".deliveries (destination_id, updated_at)`);
 
   const api = {
     kind: 'postgres',
@@ -246,6 +251,25 @@ export async function openPostgres(config) {
     recoverStale: async (cutoff) => (await sql`
       update ${T.deliveries} set status = 'pending', next_attempt_at = ${now()}
       where status = 'sending' and updated_at <= ${cutoff}`).count,
+
+    lastPerDestination: (hubId) => sql`
+      select d.destination_id, d.status, d.status_code, d.error, d.attempts, d.updated_at
+      from ${T.deliveries} d
+      where d.destination_id in (select id from ${T.destinations} where hub_id = ${hubId})
+        and d.updated_at = (select max(x.updated_at) from ${T.deliveries} x where x.destination_id = d.destination_id)`,
+    async hubStats(hubId, since) {
+      const [[counts], statuses] = await Promise.all([
+        sql`select count(*) as total, coalesce(sum(is_test), 0) as tests,
+              coalesce(sum(case when received_at >= ${since} then 1 else 0 end), 0) as recent
+            from ${T.events} where hub_id = ${hubId}`,
+        sql`select d.status, count(*) as n from ${T.deliveries} d join ${T.events} e on e.id = d.event_id
+            where e.hub_id = ${hubId} and e.received_at >= ${since} group by d.status`,
+      ]);
+      return {
+        calls: Number(counts.recent), total: Number(counts.total), tests: Number(counts.tests),
+        byStatus: Object.fromEntries(statuses.map((r) => [r.status, Number(r.n)])),
+      };
+    },
 
     async loginAttempt(ip, windowMs) {
       const ts = now();

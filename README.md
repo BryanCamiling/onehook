@@ -1,6 +1,6 @@
 # OneHook
 
-One universal webhook link that passes every call on to many company webhooks.
+One universal webhook link that passes every call on to many company webhooks. Open source, built by [Creative ISAAC](https://creativeisaac.co).
 
 You have a system that can only send a webhook to one URL, and three companies who each need to receive it. Put each company's webhook URL in a row. OneHook gives you one link. Anything sent to that link is delivered, unchanged, to every row.
 
@@ -19,7 +19,9 @@ sender ──▶ your OneHook link ─┼─ row 2  Company B   https://b.exampl
 - **Answers the sender straight away**, then delivers in the background, so one slow company never holds up the others.
 - **Retries by itself.** A row that is down or answers 5xx/429 is retried on a growing delay (10s, 1 min, 5 min, 30 min by default). Pending deliveries are stored in the database and survive a restart.
 - **Shows what happened.** Each call lists every row with delivered, retrying or failed, the status code and the error. Any delivery can be sent again by hand.
-- **Send a test call** from the dashboard to check a new row.
+- **Test one row by itself.** Check a new company's webhook without calling the others, even before the row is switched on. Or send a test call to every row at once.
+- **See each row's health at a glance.** Every row shows its last result, and the dashboard counts the last 24 hours of calls, deliveries, retries and failures.
+- **A getting-started checklist** that ticks itself off as you add rows, test them and receive the first real call.
 - **Several links.** Run separate links for separate groups of companies.
 
 ## Two ways to run it

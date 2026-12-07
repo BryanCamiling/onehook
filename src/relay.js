@@ -74,7 +74,7 @@ export function createRelay({ db, config, log = () => {} }) {
     if (!event || !destination) {
       return db.finishDelivery(delivery.id, { ...base, attempts: delivery.attempts, status: 'cancelled', error: 'Destination was removed before delivery' });
     }
-    if (!destination.enabled) {
+    if (!destination.enabled && !event.is_test) {
       return db.finishDelivery(delivery.id, { ...base, attempts: delivery.attempts, status: 'cancelled', error: 'Destination was turned off before delivery' });
     }
 

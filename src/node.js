@@ -14,6 +14,7 @@ const STATIC_FILES = {
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
   '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
+  '/fonts/plus-jakarta-sans.woff2': ['fonts/plus-jakarta-sans.woff2', 'font/woff2'],
 };
 // Keep in step with the "headers" block in vercel.json.
 export const STATIC_HEADERS = {
@@ -60,7 +61,8 @@ export function createNodeServer(app) {
       return res.end('Not found');
     }
     const content = await readFile(join(PUBLIC_DIR, entry[0]));
-    res.writeHead(200, { 'content-type': entry[1], 'content-length': content.length, 'cache-control': 'no-cache', ...STATIC_HEADERS });
+    const cache = path.startsWith('/fonts/') ? 'public, max-age=31536000, immutable' : 'no-cache';
+    res.writeHead(200, { 'content-type': entry[1], 'content-length': content.length, 'cache-control': cache, ...STATIC_HEADERS });
     res.end(req.method === 'HEAD' ? undefined : content);
   }
 

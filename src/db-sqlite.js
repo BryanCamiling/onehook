@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
 );
 CREATE INDEX IF NOT EXISTS idx_deliveries_event ON deliveries(event_id);
 CREATE INDEX IF NOT EXISTS idx_deliveries_due ON deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_deliveries_destination ON deliveries(destination_id, updated_at);
 
 CREATE TABLE IF NOT EXISTS login_attempts (
   ip TEXT PRIMARY KEY,
@@ -127,6 +128,15 @@ export function openSqlite(config) {
       next_attempt_at = ?, destination_label = ?, destination_url = ?, updated_at = ? WHERE id = ?`),
     requeueDelivery: q(`UPDATE deliveries SET status = 'pending', next_attempt_at = ?, updated_at = ? WHERE id = ? AND status != 'sending'`),
     recoverStale: q(`UPDATE deliveries SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND updated_at <= ?`),
+
+    lastPerDestination: q(`SELECT d.destination_id, d.status, d.status_code, d.error, d.attempts, d.updated_at
+      FROM deliveries d
+      WHERE d.destination_id IN (SELECT id FROM destinations WHERE hub_id = ?)
+        AND d.updated_at = (SELECT MAX(x.updated_at) FROM deliveries x WHERE x.destination_id = d.destination_id)`),
+    statusCounts: q(`SELECT d.status, COUNT(*) AS n FROM deliveries d JOIN events e ON e.id = d.event_id
+      WHERE e.hub_id = ? AND e.received_at >= ? GROUP BY d.status`),
+    eventCounts: q(`SELECT COUNT(*) AS total, COALESCE(SUM(is_test), 0) AS tests,
+      COALESCE(SUM(CASE WHEN received_at >= ? THEN 1 ELSE 0 END), 0) AS recent FROM events WHERE hub_id = ?`),
 
     loginAttempt: q(`INSERT INTO login_attempts AS la (ip, count, reset_at) VALUES (?, 1, ?)
       ON CONFLICT(ip) DO UPDATE SET
@@ -240,6 +250,15 @@ export function openSqlite(config) {
     requeueDelivery: (id) => stmts.requeueDelivery.run(now(), now(), id).changes === 1,
     // Puts back deliveries left as "sending" by a process that died mid-flight.
     recoverStale: (cutoff) => stmts.recoverStale.run(now(), cutoff).changes,
+
+    // The most recent delivery result for each row of a link.
+    lastPerDestination: (hubId) => stmts.lastPerDestination.all(hubId),
+    // Numbers for the dashboard: calls and delivery results since `since`, plus all-time call counts.
+    hubStats(hubId, since) {
+      const counts = stmts.eventCounts.get(since, hubId);
+      const byStatus = Object.fromEntries(stmts.statusCounts.all(hubId, since).map((r) => [r.status, r.n]));
+      return { calls: counts.recent, total: counts.total, tests: counts.tests, byStatus };
+    },
 
     // Counts a sign-in attempt and returns how many this address has made in the window.
     loginAttempt(ip, windowMs) {

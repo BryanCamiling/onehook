@@ -111,8 +111,9 @@ export async function createApp(config, hooks = {}) {
   });
 
   // --- the universal link ------------------------------------------------
-  async function acceptEvent(hub, { method, query, headers, body, sourceIp, isTest }) {
-    const destinations = (await db.listDestinations(hub.id)).filter((d) => d.enabled);
+  async function acceptEvent(hub, { method, query, headers, body, sourceIp, isTest, only }) {
+    // `only` limits a dashboard test to one row, so a new row can be checked without calling the others.
+    const destinations = only ? [only] : (await db.listDestinations(hub.id)).filter((d) => d.enabled);
     const eventId = await db.recordEvent({
       hubId: hub.id,
       method,
@@ -260,10 +261,25 @@ export async function createApp(config, hooks = {}) {
     if ((m = path.match(/^\/api\/hubs\/([\w-]+)$/))) {
       const hub = await requireHub(m[1]);
       if (method === 'GET') {
-        const destinations = await db.listDestinations(hub.id);
+        const since = Date.now() - 86400_000;
+        const [destinations, last, stats] = await Promise.all([db.listDestinations(hub.id), db.lastPerDestination(hub.id), db.hubStats(hub.id, since)]);
+        const health = new Map(last.map((d) => [d.destination_id, d]));
+        const s = stats.byStatus;
         return json(200, {
           hub: hubView(req, { ...hub, destination_count: destinations.length }),
-          destinations: destinations.map(destinationView),
+          destinations: destinations.map((d) => {
+            const h = health.get(d.id);
+            return { ...destinationView(d), last: h ? { status: h.status, status_code: h.status_code, error: h.error, attempts: h.attempts, at: h.updated_at } : null };
+          }),
+          // Last 24 hours, plus what the getting-started checklist needs.
+          stats: {
+            calls: stats.calls,
+            delivered: s.delivered || 0,
+            failed: s.failed || 0,
+            retrying: (s.pending || 0) + (s.sending || 0),
+            has_test: stats.tests > 0,
+            has_real_call: stats.total - stats.tests > 0,
+          },
         });
       }
       if (method === 'PATCH') {
@@ -315,10 +331,14 @@ export async function createApp(config, hooks = {}) {
 
     if ((m = path.match(/^\/api\/hubs\/([\w-]+)\/events$/)) && method === 'GET') {
       const hub = await requireHub(m[1]);
-      const events = await db.listEvents(hub.id, 30);
+      const problemsOnly = /(?:^|[?&])filter=problems(?:&|$)/.test(req.search);
+      const events = await db.listEvents(hub.id, problemsOnly ? 150 : 30);
       const byEvent = new Map(events.map((e) => [e.id, []]));
       for (const d of await db.listDeliveriesForEvents(events.map((e) => e.id))) byEvent.get(d.event_id)?.push(d);
-      return json(200, { events: events.map((e) => eventView(e, byEvent.get(e.id))) });
+      // A problem is a delivery that failed, or one that has already needed a retry.
+      const hasProblem = (list) => list.some((d) => d.status === 'failed' || (d.attempts > 0 && d.status !== 'delivered' && d.status !== 'cancelled'));
+      const shown = problemsOnly ? events.filter((e) => hasProblem(byEvent.get(e.id))).slice(0, 30) : events;
+      return json(200, { events: shown.map((e) => eventView(e, byEvent.get(e.id))) });
     }
 
     if ((m = path.match(/^\/api\/hubs\/([\w-]+)\/test$/)) && method === 'POST') {
@@ -339,6 +359,28 @@ export async function createApp(config, hooks = {}) {
         isTest: true,
       });
       return json(200, { ok: true, event_id: eventId, destinations: destinationCount });
+    }
+
+    if ((m = path.match(/^\/api\/destinations\/([\w-]+)\/test$/)) && method === 'POST') {
+      const destination = await db.getDestination(m[1]);
+      if (!destination) throw new HttpError(404, 'That row no longer exists');
+      const hub = await requireHub(destination.hub_id);
+      const body = Buffer.from(JSON.stringify({
+        event: 'onehook.test',
+        message: `Test call from the OneHook dashboard, sent only to ${destination.label || 'this row'}`,
+        link_name: hub.name,
+        sent_at: new Date().toISOString(),
+      }));
+      const { eventId } = await acceptEvent(hub, {
+        method: 'POST',
+        query: '',
+        headers: { 'content-type': 'application/json', 'user-agent': 'OneHook-Test/0.3' },
+        body,
+        sourceIp: req.ip,
+        isTest: true,
+        only: destination,
+      });
+      return json(200, { ok: true, event_id: eventId, destinations: 1 });
     }
 
     if ((m = path.match(/^\/api\/events\/([\w-]+)$/)) && method === 'GET') {

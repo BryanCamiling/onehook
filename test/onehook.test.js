@@ -435,6 +435,53 @@ test('serverless: sign-in is refused until a password is configured', async () =
   }
 });
 
+test('row health, link numbers, a single-row test and the problems filter', async () => {
+  const own = await startApp();
+  try {
+    await own.login();
+    const good = await receiver();
+    const bad = await receiver(() => 400);
+    const quiet = await receiver();
+    const { data: { hub } } = await own.api('POST', '/api/hubs', { name: 'Health' });
+    const add = async (label, r) => (await own.api('POST', `/api/hubs/${hub.id}/destinations`, { label, url: r.url })).data.destination;
+    const [g, b, q] = [await add('Good', good), await add('Bad', bad), await add('Quiet', quiet)];
+    await own.api('PATCH', `/api/destinations/${q.id}`, { enabled: false });
+
+    let detail = (await own.api('GET', `/api/hubs/${hub.id}`)).data;
+    assert.deepEqual(detail.destinations.map((d) => d.last), [null, null, null]);
+    assert.deepEqual(detail.stats, { calls: 0, delivered: 0, failed: 0, retrying: 0, has_test: false, has_real_call: false });
+
+    // A test aimed at one row reaches only that row, even while the row is switched off.
+    const single = await own.api('POST', `/api/destinations/${q.id}/test`);
+    assert.equal(single.status, 200);
+    await own.app.relay.idle();
+    assert.equal(quiet.calls.length, 1);
+    assert.match(quiet.calls[0].body, /onehook\.test/);
+    assert.equal(good.calls.length + bad.calls.length, 0);
+
+    await fetch(hub.url, { method: 'POST', body: 'real' });
+    await own.app.relay.idle();
+    assert.equal(quiet.calls.length, 1, 'a switched-off row gets no real calls');
+
+    detail = (await own.api('GET', `/api/hubs/${hub.id}`)).data;
+    const last = Object.fromEntries(detail.destinations.map((d) => [d.label, d.last]));
+    assert.equal(last.Good.status, 'delivered');
+    assert.equal(last.Bad.status, 'failed');
+    assert.equal(last.Bad.status_code, 400);
+    assert.equal(last.Quiet.status, 'delivered');
+    assert.deepEqual(detail.stats, { calls: 2, delivered: 2, failed: 1, retrying: 0, has_test: true, has_real_call: true });
+
+    const all = (await own.api('GET', `/api/hubs/${hub.id}/events`)).data.events;
+    const problems = (await own.api('GET', `/api/hubs/${hub.id}/events?filter=problems`)).data.events;
+    assert.equal(all.length, 2);
+    assert.equal(problems.length, 1);
+    assert.equal(problems[0].is_test, false);
+    assert.ok(g.id && b.id);
+  } finally {
+    await own.close();
+  }
+});
+
 test('address, URL and routing helpers', () => {
   for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', '::', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1', '::ffff:7f00:1']) {
     assert.equal(isPrivateAddress(ip), true, ip);
