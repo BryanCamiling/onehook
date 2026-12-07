@@ -38,7 +38,7 @@ It is the same code and the same dashboard either way.
 Needs Node.js 22.13 or newer. With the default SQLite storage there is nothing to install.
 
 ```bash
-git clone https://github.com/creativeisaac-co/onehook.git
+git clone https://github.com/BryanCamiling/onehook.git
 cd onehook
 cp .env.example .env      # set ADMIN_PASSWORD
 npm start
