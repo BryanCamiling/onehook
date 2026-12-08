@@ -203,6 +203,8 @@ The dashboard's look lives in three places, all under `public/`:
 - `brand/`: the client's wordmark (top bar and sign-in page) and monogram (footer).
 - `styles.css`: the colours and typefaces are the variables at the top of the file.
 
+A progress bar under the shared link follows the newest call through four steps (received, stored, passed on, delivered) using the real delivery results, and a notice says how it ended: delivered to every row, or which row will be tried again.
+
 Motion is tied to what is happening: a title sequence when a page opens, and a pulse that travels from the link to each row when a call arrives. All of it switches off for anyone whose device asks for reduced motion.
 
 ## Ideas for later

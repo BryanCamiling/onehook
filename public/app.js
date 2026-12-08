@@ -34,6 +34,12 @@ let opening = null; // the call whose details were just opened
 const freshCalls = new Set(); // calls that arrived while watching, not drawn yet
 const lastHealth = new Map(); // row id -> what its health pill last said
 const shown = { calls: 0, delivered: 0, retrying: 0, failed: 0 }; // numbers currently on screen
+let lastCall = null; // the newest call on this link: what the progress bar shows
+let sending = null; // a test call that was just pressed and has not been answered yet
+let following = null; // id of the call being checked every moment until it lands
+let staged = null; // a short hold on the "stored" step, so a fast call can still be seen going through
+const liveCalls = new Set(); // calls that arrived while this page was open
+const announced = new Set(); // calls whose result has already been announced
 
 // --- helpers ---------------------------------------------------------------
 
@@ -82,11 +88,13 @@ async function api(method, path, body) {
 }
 
 let toastTimer;
-function toast(message, bad = false) {
+// kind: true or 'bad' for a problem, 'ok' for a success worth noticing, nothing for a plain note.
+function toast(message, kind = '') {
+  const tone = kind === true ? 'bad' : kind || '';
   toastEl.textContent = message;
-  toastEl.className = `show${bad ? ' bad' : ''}`;
+  toastEl.className = `show${tone ? ` ${tone}` : ''}`;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toastEl.className = ''; }, bad ? 5000 : 2400);
+  toastTimer = setTimeout(() => { toastEl.className = ''; }, tone ? 5000 : 2400);
 }
 const fail = (err) => { if (!(err instanceof SignedOut)) toast(err.message, true); };
 
@@ -280,6 +288,7 @@ async function loadHub() {
   state.rows = detail.destinations;
   state.stats = detail.stats;
   state.events = log.events;
+  noteLastCall(log.events);
   seen = new Set(log.events.map((e) => e.id));
   freshCalls.clear();
   for (const key of Object.keys(shown)) shown[key] = 0;
@@ -299,6 +308,10 @@ function selectHub(id) {
   state.hubId = id;
   state.open.clear();
   state.filter = 'all';
+  lastCall = null;
+  sending = null;
+  following = null;
+  staged = null;
   cutNext = true;
   remember('onehook.hub', id);
   loadHub().catch(fail);
@@ -389,8 +402,9 @@ function renderHub() {
     h('div', { class: 'url', id: 'universal-url' }, hub.url),
     h('div', { class: 'acts' },
       h('button', { class: 'btn solid', type: 'button', onclick: () => copy(hub.url, 'Link copied') }, 'Copy link'),
-      h('button', { class: 'btn', type: 'button', disabled: !hub.enabled || onRows === 0, onclick: sendTest }, 'Send test call'),
+      h('button', { class: 'btn', type: 'button', disabled: !hub.enabled || onRows === 0, onclick: () => sendTest() }, 'Send test call'),
       h('span', { class: 'note' }, !hub.enabled ? 'Resume the link to send a test.' : onRows === 0 ? 'Add a row to send a test.' : `Goes to ${onRows === 1 ? 'the 1 row' : `all ${onRows} rows`} that ${onRows === 1 ? 'is' : 'are'} on.`)),
+    callbar(),
     h('details', { class: 'howto' },
       h('summary', {}, 'How to send to this link'),
       h('p', {}, 'Send to it exactly as you would send to any one of the companies. POST, PUT, PATCH, DELETE and GET are passed on with the same body, headers and query string.'),
@@ -432,8 +446,94 @@ function renderHub() {
   renderLive();
 }
 
+// --- the progress bar: where the newest call has got to ---------------------------------
+
+// Built once per draw and then updated in place, so the bar can move instead of jumping.
+function callbar() {
+  const fill = h('div', { class: 'fill' });
+  const track = h('div', { class: 'track', role: 'progressbar', 'aria-label': 'Progress of the newest call', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0' }, fill);
+  const text = h('div', { class: 'callbar-text', role: 'status', 'aria-live': 'polite' });
+  const time = h('div', { class: 'callbar-time' });
+  const steps = ['Received', 'Stored', 'Passed on', 'Delivered'].map((name) => h('li', {}, name));
+  const root = h('div', { class: 'callbar' }, h('div', { class: 'callbar-top' }, text, time), track, h('ol', { class: 'steps' }, steps));
+  ui.bar = { root, fill, track, text, time, steps };
+  paintCallbar();
+  return root;
+}
+
+// Sorts one call's deliveries into what the bar needs to say.
+function progressOf(call) {
+  const all = call.deliveries;
+  const names = (list) => list.map((d) => d.label || 'a row').join(', ');
+  const delivered = all.filter((d) => d.status === 'delivered');
+  const moving = all.filter((d) => d.status === 'sending' || (d.status === 'pending' && !d.attempts));
+  const retrying = all.filter((d) => d.status === 'pending' && d.attempts > 0);
+  const stopped = all.filter((d) => d.status === 'failed' || d.status === 'cancelled');
+  const rows = (n) => `${n} ${n === 1 ? 'row' : 'rows'}`;
+  const what = call.is_test ? 'Test call' : 'Call';
+  if (all.length === 0) return { settled: true, good: false, mode: 'part', pct: 100, step: 2, label: `${what} received and stored. No rows were on, so it was not passed on.` };
+  if (moving.length) {
+    return {
+      settled: false, good: false, mode: 'run', step: 3, pct: 30 + 70 * ((all.length - moving.length) / all.length),
+      label: `${what} received. Passing it on: ${delivered.length} of ${rows(all.length)} delivered`,
+    };
+  }
+  if (delivered.length === all.length) return { settled: true, good: true, mode: 'done', pct: 100, step: 4, label: `${what} delivered to ${all.length === 1 ? names(all) : `all ${all.length} rows`}` };
+  const trouble = [
+    retrying.length ? `${names(retrying)} will be tried again.` : '',
+    stopped.length ? `${names(stopped)} did not get it.` : '',
+  ].filter(Boolean).join(' ');
+  return { settled: true, good: false, mode: stopped.length ? 'bad' : 'part', pct: 100, step: 3, label: `${what} delivered to ${delivered.length} of ${rows(all.length)}. ${trouble}` };
+}
+
+function paintCallbar() {
+  const bar = ui.bar;
+  if (!bar) return;
+  let view;
+  if (sending) view = { mode: 'run', pct: 12, step: 1, label: sending, time: '' };
+  else if (staged && Date.now() < staged.until) view = { mode: 'run', pct: 30, step: 2, label: staged.label, time: 'Just now' };
+  else if (lastCall) view = { ...progressOf(lastCall), time: cap(ago(lastCall.received_at)) };
+  else view = { mode: '', pct: 0, step: 0, label: 'No calls yet. Send a test call to watch one go through.', time: '' };
+  bar.root.className = `callbar ${view.mode}`;
+  bar.fill.style.width = `${view.pct}%`;
+  bar.track.setAttribute('aria-valuenow', String(Math.round(view.pct)));
+  if (bar.text.textContent !== view.label) bar.text.textContent = view.label;
+  bar.time.textContent = view.time;
+  bar.steps.forEach((li, i) => li.classList.toggle('on', i < view.step));
+}
+
+// Keeps hold of the newest call. The Problems filter hides the calls that went well, so under it only refresh the one we already have.
+function noteLastCall(events) {
+  if (state.filter === 'all') lastCall = events[0] || null;
+  else if (lastCall) lastCall = events.find((e) => e.id === lastCall.id) || lastCall;
+}
+
+// Says once, out loud, how a call that arrived while you were watching turned out.
+function announceResult() {
+  if (!lastCall || !liveCalls.has(lastCall.id) || announced.has(lastCall.id)) return;
+  if (staged && Date.now() < staged.until) return; // the bar has not caught up yet; this runs again when it has
+  const result = progressOf(lastCall);
+  if (!result.settled) return;
+  announced.add(lastCall.id);
+  toast(result.label, result.good ? 'ok' : 'bad');
+}
+
+// After a call comes in, look again every moment until every row has answered, so the bar keeps up with it.
+async function follow(id) {
+  following = id;
+  liveCalls.add(id);
+  const giveUp = Date.now() + 30000;
+  while (following === id && Date.now() < giveUp) {
+    await refresh();
+    if (lastCall && lastCall.id === id && progressOf(lastCall).settled) break;
+    await new Promise((resolve) => setTimeout(resolve, 700));
+  }
+  if (following === id) following = null;
+}
+
 // The parts that change while you watch: checklist, numbers, row health and the call log.
 function renderLive() {
+  paintCallbar();
   const s = state.stats || { calls: 0, delivered: 0, failed: 0, retrying: 0 };
   const on = state.rows.filter((r) => r.enabled).length;
   ui.rowsMeta.textContent = state.rows.length ? `${state.rows.length} ${state.rows.length === 1 ? 'row' : 'rows'}, ${on} on.` : 'No rows yet.';
@@ -526,12 +626,24 @@ function renderStart() {
       h('div', {}, h('b', {}, title, done ? h('span', { class: 'sr' }, ' (done)') : null), h('span', {}, text)))))));
 }
 
-async function sendTest() {
+// Sends a test call and follows it on the progress bar until every row has answered.
+async function sendTest(path = `/api/hubs/${state.hubId}/test`, label = 'Sending a test call') {
+  if (sending) return;
+  sending = label;
+  paintCallbar();
   try {
-    const { destinations } = await api('POST', `/api/hubs/${state.hubId}/test`);
-    toast(`Test call sent to ${destinations} ${destinations === 1 ? 'row' : 'rows'}`);
-    soon();
-  } catch (err) { fail(err); }
+    const sent = await api('POST', typeof path === 'string' ? path : `/api/hubs/${state.hubId}/test`);
+    sending = null;
+    // The call is stored and already on its way. Hold that step on screen for a moment, then show where it really is.
+    staged = { until: Date.now() + 700, label: `Stored. Passing it on to ${sent.destinations} ${sent.destinations === 1 ? 'row' : 'rows'}` };
+    paintCallbar();
+    setTimeout(() => { paintCallbar(); announceResult(); }, 720);
+    follow(sent.event_id);
+  } catch (err) {
+    sending = null;
+    paintCallbar();
+    fail(err);
+  }
 }
 
 // --- rows --------------------------------------------------------------------------
@@ -595,11 +707,7 @@ function rowCard(r, number) {
       h('button', {
         class: 'btn quiet small', type: 'button', title: 'Send a test call to this row only',
         onclick: async () => {
-          try {
-            await api('POST', `/api/destinations/${r.id}/test`);
-            toast(`Test call sent to ${name} only`);
-            soon();
-          } catch (err) { fail(err); }
+          await sendTest(`/api/destinations/${r.id}/test`, `Sending a test call to ${name} only`);
         },
       }, 'Test'),
       confirmButton('Remove', 'Remove row?', async () => {
@@ -738,7 +846,15 @@ async function loadDetail(id) {
 // --- staying current -------------------------------------------------------------------
 
 let lastSignature = '';
-async function refresh(force = false) {
+let checking = null;
+// One check at a time. A second ask while one is out waits for that one instead of sending another.
+function refresh(force = false) {
+  if (checking && !force) return checking;
+  const mine = refreshNow(force).finally(() => { if (checking === mine) checking = null; });
+  checking = mine;
+  return mine;
+}
+async function refreshNow(force) {
   if (!state.hubId) return;
   const asked = `${state.hubId} ${state.filter}`;
   try {
@@ -749,8 +865,13 @@ async function refresh(force = false) {
     seen = new Set(log.events.map((e) => e.id));
     for (const e of arrived) freshCalls.add(e.id);
     const justNow = arrived.filter((e) => Date.now() - e.received_at < 20000);
+    for (const e of justNow) liveCalls.add(e.id);
+    noteLastCall(log.events);
     const announce = () => {
       if (justNow.length && state.filter === 'all') pulse(new Set(justNow.flatMap((e) => e.deliveries.map((d) => d.destination_id))));
+      announceResult();
+      // A call nobody pressed a button for (a real one) is followed the same way as a test.
+      if (lastCall && liveCalls.has(lastCall.id) && !following && !progressOf(lastCall).settled) follow(lastCall.id);
     };
     const sameRows = detail.destinations.length === state.rows.length && detail.destinations.every((d, i) => d.id === state.rows[i].id);
     state.stats = detail.stats;
