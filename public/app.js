@@ -777,7 +777,13 @@ const soon = () => { refresh(true); setTimeout(refresh, 1500); setTimeout(refres
 
 function startPolling() {
   stopPolling();
-  state.timer = setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+  // One check at a time: if the last one has not come back yet, wait for it instead of piling another on top.
+  let busy = false;
+  state.timer = setInterval(async () => {
+    if (document.hidden || busy) return;
+    busy = true;
+    try { await refresh(); } finally { busy = false; }
+  }, 5000);
 }
 function stopPolling() {
   clearInterval(state.timer);

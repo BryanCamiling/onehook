@@ -3,6 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { randomBytes } from 'node:crypto';
 
 import { loadConfig } from '../src/config.js';
@@ -91,10 +92,11 @@ after(async () => {
   await ctx.close();
   for (const r of receivers) r.close();
   if (PG_URL && schemas.length) {
-    const { default: postgres } = await import('postgres');
-    const sql = postgres(PG_URL, { onnotice: false, max: 1 });
-    for (const schema of schemas) await sql.unsafe(`drop schema if exists "${schema}" cascade`);
-    await sql.end();
+    const { default: pg } = await import('pg');
+    const client = new pg.Client({ connectionString: PG_URL });
+    await client.connect();
+    for (const schema of schemas) await client.query(`drop schema if exists "${schema}" cascade`);
+    await client.end();
   }
 });
 
@@ -479,6 +481,110 @@ test('row health, link numbers, a single-row test and the problems filter', asyn
     assert.ok(g.id && b.id);
   } finally {
     await own.close();
+  }
+});
+
+// Stands between the app and Postgres and writes down the type of every message the app sends.
+function wiretap(target) {
+  const sessions = [];
+  const server = net.createServer((client) => {
+    const upstream = net.connect(Number(target.port) || 5432, target.hostname);
+    const session = { types: '', dead: false };
+    sessions.push(session);
+    let pending = Buffer.alloc(0);
+    let started = false;
+    client.on('data', (chunk) => {
+      if (session.dead) return; // swallowed: what a connection looks like after its other end has gone away quietly
+      upstream.write(chunk);
+      pending = Buffer.concat([pending, chunk]);
+      for (;;) {
+        if (!started) { // the first message has no type byte: length, then protocol version
+          if (pending.length < 8) return;
+          const length = pending.readInt32BE(0);
+          if (pending.length < length) return;
+          started = pending.readInt32BE(4) === 196608;
+          pending = pending.subarray(length);
+          continue;
+        }
+        if (pending.length < 5) return;
+        const length = pending.readInt32BE(1);
+        if (pending.length < length + 1) return;
+        session.types += String.fromCharCode(pending[0]);
+        pending = pending.subarray(length + 1);
+      }
+    });
+    upstream.on('data', (chunk) => client.write(chunk));
+    const end = () => { client.destroy(); upstream.destroy(); };
+    client.on('error', end); upstream.on('error', end); client.on('close', end); upstream.on('close', end);
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ port: server.address().port, sessions, close: () => server.close() })));
+}
+
+// A transaction pooler (Supabase's port 6543, PgBouncer) lends one database connection to many clients,
+// swapping between queries. A query sent in two steps (Parse and Describe, wait, then Bind and Execute)
+// can strand that shared connection half-finished, and the next client to get it waits for ever. This
+// went wrong in production once. Every query must leave in one step that ends in a Sync.
+test('postgres: every query is sent in one step, so a shared pooler connection is never left half-finished', { skip: !PG_URL }, async () => {
+  const target = new URL(PG_URL);
+  const tap = await wiretap(target);
+  const through = new URL(PG_URL);
+  through.hostname = '127.0.0.1';
+  through.port = String(tap.port);
+  const one = await startApp({ databaseUrl: through.href, serverless: true });
+  try {
+    await one.login();
+    const { data: { hub } } = await one.api('POST', '/api/hubs', { name: 'Through a pooler' });
+    const [a, b] = await Promise.all([receiver(), receiver(() => 500)]);
+    for (const [label, r] of [['A', a], ['B', b]]) await one.api('POST', `/api/hubs/${hub.id}/destinations`, { label, url: r.url });
+    const hit = await fetch(hub.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"n":1}' });
+    assert.equal(hit.status, 200);
+    await one.app.relay.tick(2000);
+    // The dashboard asks for several things at once, more than the three connections a function may hold.
+    const answers = await Promise.all(Array.from({ length: 12 }, (_, i) =>
+      one.api('GET', i % 3 === 0 ? '/api/hubs' : i % 3 === 1 ? `/api/hubs/${hub.id}` : `/api/hubs/${hub.id}/events`)));
+    assert.ok(answers.every((r) => r.status === 200));
+    const detail = answers[1].data;
+    assert.equal(detail.stats.calls, 1);
+    assert.equal(detail.destinations.length, 2);
+    assert.equal(detail.destinations[0].last.status, 'delivered');
+    assert.equal((await one.api('POST', `/api/hubs/${hub.id}/test`)).status, 200);
+    await one.app.relay.tick(2000);
+    assert.equal((await one.api('DELETE', `/api/hubs/${hub.id}`)).status, 200);
+
+    const sent = tap.sessions.map((s) => s.types.replace(/^p+/, '')); // p: password exchange at sign-on
+    assert.ok(sent.length >= 2 && sent.join('').length > 60, 'the app talked to Postgres through the tap');
+    for (const types of sent) {
+      assert.ok(!types.includes('H'), `a Flush was sent, which means a query went out in two steps: ${types}`);
+      // Q is a plain query. P B D E S is Parse, Bind, Describe, Execute, Sync: text and values together. X closes.
+      assert.match(types, /^(?:Q|PBDES)*X?$/, `unexpected message order: ${types}`);
+    }
+  } finally {
+    await one.close();
+    tap.close();
+  }
+});
+
+test('postgres: connections that have gone silent cost one short wait, not a stuck request', { skip: !PG_URL }, async () => {
+  const tap = await wiretap(new URL(PG_URL));
+  const through = new URL(PG_URL);
+  through.hostname = '127.0.0.1';
+  through.port = String(tap.port);
+  const one = await startApp({ databaseUrl: through.href, serverless: true, databaseQueryTimeoutMs: 300 });
+  try {
+    await one.login();
+    await one.api('POST', '/api/hubs', { name: 'Still here' });
+    await Promise.all(Array.from({ length: 6 }, () => one.api('GET', '/api/hubs'))); // open every connection it may hold
+    for (const session of tap.sessions) session.dead = true;
+
+    const started = Date.now();
+    const res = await one.api('GET', '/api/hubs');
+    assert.equal(res.status, 200, 'the request is answered from a new connection');
+    assert.equal(res.data.hubs.length, 1);
+    assert.ok(Date.now() - started < 3000, `answered in ${Date.now() - started} ms`);
+    assert.equal((await one.api('GET', '/api/hubs')).status, 200);
+  } finally {
+    await one.close();
+    tap.close();
   }
 });
 

@@ -98,6 +98,8 @@ Things that differ from the server version:
 
 ### What it creates in Supabase
 
+Use the transaction pooler connection string (port 6543). OneHook sends every query in a single step and never holds a transaction open between steps, which is what a transaction pooler needs: a pooled connection is lent to many clients, and a query left half-sent on it would stall whoever is given it next.
+
 Six small tables in their own schema, `onehook`, kept out of `public` so Supabase's auto-generated API does not expose them. Row level security is switched on for every table with no policies, and the `anon` and `authenticated` roles have no access to the schema. Only the database connection in `DATABASE_URL` can read or write them.
 
 ## Using the link
@@ -139,6 +141,7 @@ All settings are environment variables. `.env.example` lists them with defaults.
 | `ADMIN_PASSWORD` | generated on a server, required on Vercel | Dashboard password |
 | `DATABASE_URL` | empty | Postgres connection string. Empty means a local SQLite file |
 | `DATABASE_SCHEMA` | `onehook` | Postgres schema that holds the tables |
+| `DATABASE_QUERY_TIMEOUT_MS` | `15000` | How long one database query may take before it is tried once more on a new connection |
 | `CRON_SECRET` | empty | Protects `/api/cron/tick`. Required on Vercel |
 | `PORT` | `3000` | Port to listen on (server) |
 | `DATA_DIR` | `./data` | Where the SQLite file lives (server) |

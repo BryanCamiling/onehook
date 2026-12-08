@@ -20,6 +20,7 @@ export function loadConfig(overrides = {}) {
     databaseUrl: env.DATABASE_URL || env.POSTGRES_URL || '',
     databaseSchema: env.DATABASE_SCHEMA || 'onehook',
     databaseSsl: (env.DATABASE_SSL || '').toLowerCase(), // '', 'true' or 'false'
+    databaseQueryTimeoutMs: int(env.DATABASE_QUERY_TIMEOUT_MS, 15000),
     dataDir: env.DATA_DIR || './data',
     // Password for the dashboard. On a server, one is generated and printed at startup if empty.
     adminPassword: env.ADMIN_PASSWORD || '',

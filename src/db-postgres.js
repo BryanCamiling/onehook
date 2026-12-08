@@ -1,7 +1,14 @@
-// Postgres backend. Written for Supabase's transaction pooler (port 6543), which is
-// why prepared statements are off, but it works with any Postgres 13+.
+// Postgres backend, written for Supabase's transaction pooler (port 6543). It works with any Postgres 13+.
+//
+// One rule matters more than any other here: every query goes out as a single step that ends in a Sync.
+// A transaction pooler hands the same database connection to different clients between queries. A driver
+// that asks "what types does this query take?" first and sends the values in a second step can leave a
+// connection half-finished if the function is frozen or stopped in between, and the next client to be
+// given that connection waits for an answer that never comes. node-postgres (`pg`) sends the query text
+// and its values together, so that cannot happen. For the same reason nothing here opens a multi-step
+// transaction: a call and its deliveries are written by one statement.
 
-import postgres from 'postgres';
+import pg from 'pg';
 import { newId, newToken } from './ids.js';
 
 // Everything lives in its own schema, away from `public`, so Supabase's auto-generated
@@ -94,12 +101,24 @@ end $$;
 `;
 }
 
-function sslFor(config, url) {
-  if (config.databaseSsl === 'false') return false;
-  if (config.databaseSsl === 'true') return 'require';
-  let host = '';
-  try { host = new URL(url).hostname; } catch { /* postgres will report the bad URL */ }
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '' ? false : 'require';
+// Turns DATABASE_URL into explicit settings, so that TLS is decided here and not by URL parameters.
+function connectionSettings(config) {
+  const url = new URL(config.databaseUrl);
+  const host = decodeURIComponent(url.hostname);
+  const local = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === '';
+  const mode = url.searchParams.get('sslmode');
+  let secure = !local && mode !== 'disable';
+  if (config.databaseSsl === 'false') secure = false;
+  if (config.databaseSsl === 'true') secure = true;
+  return {
+    host: host.replace(/^\[|\]$/g, '') || 'localhost',
+    port: Number(url.port) || 5432,
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    database: decodeURIComponent(url.pathname.slice(1)) || 'postgres',
+    // Encrypted, without checking the certificate chain: the same as `sslmode=require`.
+    ssl: secure ? { rejectUnauthorized: false } : false,
+  };
 }
 
 export async function openPostgres(config) {
@@ -108,181 +127,227 @@ export async function openPostgres(config) {
     throw new Error('DATABASE_SCHEMA must be lowercase letters, digits and underscores');
   }
 
-  const sql = postgres(config.databaseUrl, {
-    prepare: false, // required by transaction-mode poolers
+  const settings = {
+    ...connectionSettings(config),
     max: config.serverless ? 3 : 10,
-    idle_timeout: 20,
-    connect_timeout: 10,
-    ssl: sslFor(config, config.databaseUrl),
-    onnotice: false,
-    // int8 (timestamps in ms, counts) fits a JS number comfortably.
-    types: { int8AsNumber: { from: [20], parse: (x) => Number(x) } },
-  });
-
-  const t = (name) => sql(`${schema}.${name}`);
-  const T = {
-    settings: t('settings'),
-    hubs: t('hubs'),
-    destinations: t('destinations'),
-    events: t('events'),
-    deliveries: t('deliveries'),
-    logins: t('login_attempts'),
+    idleTimeoutMillis: 20_000,
+    connectionTimeoutMillis: 10_000,
+    // A query that gets no answer fails after this long and its connection is thrown away,
+    // so one bad connection can never hold a request until the host gives up on it.
+    query_timeout: config.databaseQueryTimeoutMs || 15_000,
+    keepAlive: true,
+    allowExitOnIdle: true,
+    types: {
+      // int8 (timestamps in ms, counts) fits a JS number comfortably.
+      getTypeParser: (oid, format) => (oid === 20 && format !== 'binary' ? Number : pg.types.getTypeParser(oid, format)),
+    },
   };
-  const now = () => Date.now();
-  const first = (rows) => rows[0] ?? null;
+  const openPool = () => {
+    const made = new pg.Pool(settings);
+    // A connection that drops while idle must not take the process down with it.
+    made.on('error', (err) => console.error(`[onehook] database connection lost: ${err.message}`));
+    return made;
+  };
+  let pool = openPool();
+  let closing = null;
+  let lastUse = Date.now();
+  // Swaps in a new set of connections and lets the old set finish what it is doing and close.
+  const retire = (old) => {
+    if (pool === old) pool = openPool();
+    old.end().catch(() => {});
+  };
 
-  // Create the tables on first use. One cheap lookup on later starts.
-  const [{ present, current }] = await sql`
-    select to_regclass(${`"${schema}".login_attempts`}) is not null as present,
-           to_regclass(${`"${schema}".deliveries_destination_idx`}) is not null as current`;
-  if (!present) await sql.unsafe(schemaSql(schema));
-  // Installs from before 0.3 lack this index. Adding it is safe to repeat.
-  else if (!current) await sql.unsafe(`create index if not exists deliveries_destination_idx on "${schema}".deliveries (destination_id, updated_at)`);
+  // Runs one statement. If the connection itself let us down, it is asked once more on a new one:
+  //  - the connection dropped or went silent. A serverless function that was frozen for a while can wake up
+  //    holding dead connections, so after a quiet spell it starts with new ones instead of finding out the slow way;
+  //  - Postgres answered "statement cancelled" at once, which is what a pooler connection says when an earlier
+  //    client left it half-finished. That answer also clears it, so the second ask goes through.
+  // Rows are written with ids chosen before the first try, so asking twice cannot store a row twice.
+  async function run(text, values) {
+    const quietFor = Date.now() - lastUse;
+    lastUse = Date.now();
+    if (config.serverless && quietFor > 25_000) retire(pool);
+    const using = pool;
+    const started = Date.now();
+    try {
+      return await using.query(text, values);
+    } catch (err) {
+      const fromPostgres = /^[0-9A-Z]{5}$/.test(String(err.code || ''));
+      const leftover = err.code === '57014' && Date.now() - started < 3000;
+      if (closing || (fromPostgres && !leftover)) throw err;
+      if (!fromPostgres) retire(using);
+      return await pool.query(text, values);
+    } finally {
+      lastUse = Date.now();
+    }
+  }
+  const rows = async (text, values) => (await run(text, values)).rows;
+  const first = async (text, values) => (await rows(text, values))[0] ?? null;
+  const changed = async (text, values) => (await run(text, values)).rowCount;
+
+  const T = Object.fromEntries(
+    Object.entries({ settings: 'settings', hubs: 'hubs', destinations: 'destinations', events: 'events', deliveries: 'deliveries', logins: 'login_attempts' })
+      .map(([key, table]) => [key, `"${schema}".${table}`]),
+  );
+  const now = () => Date.now();
+
+  try {
+    // Create the tables on first use. One cheap lookup on later starts.
+    const { present, current } = await first(
+      'select to_regclass($1::text) is not null as present, to_regclass($2::text) is not null as current',
+      [`"${schema}".login_attempts`, `"${schema}".deliveries_destination_idx`],
+    );
+    if (!present) await run(schemaSql(schema));
+    // Installs from before 0.3 lack this index. Adding it is safe to repeat.
+    else if (!current) await run(`create index if not exists deliveries_destination_idx on ${T.deliveries} (destination_id, updated_at)`);
+  } catch (err) {
+    await pool.end().catch(() => {});
+    throw err;
+  }
 
   const api = {
     kind: 'postgres',
-    close: () => sql.end({ timeout: 5 }),
+    close: () => (closing ??= pool.end()),
 
     async getSetting(key) {
-      return first(await sql`select value from ${T.settings} where key = ${key}`)?.value ?? null;
+      return (await first(`select value from ${T.settings} where key = $1`, [key]))?.value ?? null;
     },
     async setSetting(key, value) {
-      await sql`insert into ${T.settings} (key, value) values (${key}, ${String(value)})
-        on conflict (key) do update set value = excluded.value`;
+      await run(`insert into ${T.settings} (key, value) values ($1, $2) on conflict (key) do update set value = excluded.value`, [key, String(value)]);
     },
+    // One statement: store the value unless one is already there, and return whichever is stored.
     async setSettingIfAbsent(key, value) {
-      await sql`insert into ${T.settings} (key, value) values (${key}, ${String(value)}) on conflict (key) do nothing`;
-      return (await sql`select value from ${T.settings} where key = ${key}`)[0].value;
+      const row = await first(`
+        with added as (insert into ${T.settings} (key, value) values ($1, $2) on conflict (key) do nothing returning value)
+        select value from added union all select value from ${T.settings} where key = $1 limit 1`, [key, String(value)]);
+      // Another instance may have stored it in the same instant; in that case it is there by now.
+      return row ? row.value : (await first(`select value from ${T.settings} where key = $1`, [key])).value;
     },
 
-    listHubs: () => sql`
+    listHubs: () => rows(`
       select h.*,
         (select count(*) from ${T.destinations} d where d.hub_id = h.id) as destination_count,
         (select max(received_at) from ${T.events} e where e.hub_id = h.id) as last_event_at
-      from ${T.hubs} h order by h.created_at asc`,
-    getHub: async (id) => first(await sql`select * from ${T.hubs} where id = ${id}`),
-    getHubByToken: async (token) => first(await sql`select * from ${T.hubs} where token = ${token}`),
-    createHub: async (name) => first(await sql`
-      insert into ${T.hubs} (id, name, token, enabled, created_at)
-      values (${newId()}, ${name}, ${newToken()}, 1, ${now()}) returning *`),
-    updateHub: async (id, { name, enabled }) => first(await sql`
-      update ${T.hubs} set name = ${name}, enabled = ${enabled ? 1 : 0} where id = ${id} returning *`),
-    rotateHubToken: async (id) => first(await sql`
-      update ${T.hubs} set token = ${newToken()} where id = ${id} returning *`),
+      from ${T.hubs} h order by h.created_at asc`),
+    getHub: (id) => first(`select * from ${T.hubs} where id = $1`, [id]),
+    getHubByToken: (token) => first(`select * from ${T.hubs} where token = $1`, [token]),
+    createHub: (name) => first(
+      `insert into ${T.hubs} (id, name, token, enabled, created_at) values ($1, $2, $3, 1, $4) returning *`,
+      [newId(), name, newToken(), now()]),
+    updateHub: (id, { name, enabled }) => first(
+      `update ${T.hubs} set name = $1, enabled = $2 where id = $3 returning *`, [name, enabled ? 1 : 0, id]),
+    rotateHubToken: (id) => first(`update ${T.hubs} set token = $1 where id = $2 returning *`, [newToken(), id]),
     async deleteHub(id) {
-      await sql`delete from ${T.hubs} where id = ${id}`;
+      await run(`delete from ${T.hubs} where id = $1`, [id]);
     },
 
-    listDestinations: (hubId) => sql`
-      select * from ${T.destinations} where hub_id = ${hubId} order by position asc, created_at asc`,
-    getDestination: async (id) => first(await sql`select * from ${T.destinations} where id = ${id}`),
-    countDestinations: async (hubId) =>
-      (await sql`select count(*) as n from ${T.destinations} where hub_id = ${hubId}`)[0].n,
-    createDestination: async (hubId, { label, url }) => first(await sql`
+    listDestinations: (hubId) => rows(`select * from ${T.destinations} where hub_id = $1 order by position asc, created_at asc`, [hubId]),
+    getDestination: (id) => first(`select * from ${T.destinations} where id = $1`, [id]),
+    countDestinations: async (hubId) => (await first(`select count(*) as n from ${T.destinations} where hub_id = $1`, [hubId])).n,
+    createDestination: (hubId, { label, url }) => first(`
       insert into ${T.destinations} (id, hub_id, label, url, enabled, position, created_at)
-      values (${newId()}, ${hubId}, ${label}, ${url}, 1,
-        (select coalesce(max(position), 0) + 1 from ${T.destinations} where hub_id = ${hubId}), ${now()})
-      returning *`),
-    updateDestination: async (id, { label, url, enabled }) => first(await sql`
-      update ${T.destinations} set label = ${label}, url = ${url}, enabled = ${enabled ? 1 : 0}
-      where id = ${id} returning *`),
+      values ($1, $2, $3, $4, 1, (select coalesce(max(position), 0) + 1 from ${T.destinations} where hub_id = $2), $5)
+      returning *`, [newId(), hubId, label, url, now()]),
+    updateDestination: (id, { label, url, enabled }) => first(
+      `update ${T.destinations} set label = $1, url = $2, enabled = $3 where id = $4 returning *`, [label, url, enabled ? 1 : 0, id]),
     async deleteDestination(id) {
-      await sql`delete from ${T.destinations} where id = ${id}`;
+      await run(`delete from ${T.destinations} where id = $1`, [id]);
     },
 
+    // The call and one delivery per row are written by a single statement, so they are saved together or not at all.
     async recordEvent({ hubId, method, query, headers, body, contentType, sourceIp, isTest, destinations }) {
       const eventId = newId();
       const ts = now();
       const payload = body && body.length ? body : null;
-      await sql.begin(async (tx) => {
-        await tx`
+      await run(`
+        with e as (
           insert into ${T.events} (id, hub_id, method, query, headers, body, body_size, content_type, source_ip, is_test, received_at)
-          values (${eventId}, ${hubId}, ${method}, ${query}, ${JSON.stringify(headers)}, ${payload},
-            ${body ? body.length : 0}, ${contentType}, ${sourceIp}, ${isTest ? 1 : 0}, ${ts})`;
-        if (destinations.length) {
-          const rows = destinations.map((d) => ({
-            id: newId(), event_id: eventId, destination_id: d.id, destination_label: d.label, destination_url: d.url,
-            status: 'pending', attempts: 0, next_attempt_at: ts, created_at: ts, updated_at: ts,
-          }));
-          await tx`insert into ${T.deliveries} ${tx(rows)}`;
-        }
-      });
+          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::bigint)
+          returning id
+        )
+        insert into ${T.deliveries}
+          (id, event_id, destination_id, destination_label, destination_url, status, attempts, next_attempt_at, created_at, updated_at)
+        select d.id, e.id, d.destination_id, d.label, d.url, 'pending', 0, $11::bigint, $11::bigint, $11::bigint
+        from e, unnest($12::text[], $13::text[], $14::text[], $15::text[]) as d(id, destination_id, label, url)`,
+      [
+        eventId, hubId, method, query, JSON.stringify(headers), payload, body ? body.length : 0, contentType, sourceIp, isTest ? 1 : 0, ts,
+        destinations.map(() => newId()), destinations.map((d) => d.id), destinations.map((d) => d.label), destinations.map((d) => d.url),
+      ]);
       return eventId;
     },
-    getEvent: async (id) => first(await sql`select * from ${T.events} where id = ${id}`),
-    listEvents: (hubId, limit) => sql`
+    getEvent: (id) => first(`select * from ${T.events} where id = $1`, [id]),
+    listEvents: (hubId, limit) => rows(`
       select id, hub_id, method, query, body_size, content_type, source_ip, is_test, received_at
-      from ${T.events} where hub_id = ${hubId} order by received_at desc limit ${limit}`,
-    pruneEventsBefore: async (ts) => (await sql`delete from ${T.events} where received_at < ${ts}`).count,
+      from ${T.events} where hub_id = $1 order by received_at desc limit $2`, [hubId, limit]),
+    pruneEventsBefore: (ts) => changed(`delete from ${T.events} where received_at < $1`, [ts]),
     async pruneLoginAttempts() {
-      await sql`delete from ${T.logins} where reset_at < ${now()}`;
+      await run(`delete from ${T.logins} where reset_at < $1`, [now()]);
     },
 
-    getDelivery: async (id) => first(await sql`select * from ${T.deliveries} where id = ${id}`),
-    listDeliveriesForEvent: (eventId) => sql`
-      select * from ${T.deliveries} where event_id = ${eventId} order by created_at asc, id asc`,
+    getDelivery: (id) => first(`select * from ${T.deliveries} where id = $1`, [id]),
+    listDeliveriesForEvent: (eventId) => rows(`select * from ${T.deliveries} where event_id = $1 order by created_at asc, id asc`, [eventId]),
     async listDeliveriesForEvents(eventIds) {
       if (eventIds.length === 0) return [];
-      return sql`select * from ${T.deliveries} where event_id in ${sql(eventIds)} order by created_at asc, id asc`;
+      return rows(`select * from ${T.deliveries} where event_id = any($1::text[]) order by created_at asc, id asc`, [eventIds]);
     },
     // Several function instances may run at once; SKIP LOCKED makes sure each delivery is taken by only one.
-    claimDue: (limit) => sql`
-      update ${T.deliveries} d set status = 'sending', updated_at = ${now()}
+    claimDue: (limit) => rows(`
+      update ${T.deliveries} d set status = 'sending', updated_at = $1
       where d.id in (
         select id from ${T.deliveries}
-        where status = 'pending' and next_attempt_at <= ${now()}
-        order by next_attempt_at asc limit ${limit}
+        where status = 'pending' and next_attempt_at <= $1
+        order by next_attempt_at asc limit $2
         for update skip locked
       )
-      returning d.*`,
-    hasDue: async () =>
-      (await sql`select 1 from ${T.deliveries} where status = 'pending' and next_attempt_at <= ${now()} limit 1`).length > 0,
+      returning d.*`, [now(), limit]),
+    hasDue: async () => (await rows(`select 1 from ${T.deliveries} where status = 'pending' and next_attempt_at <= $1 limit 1`, [now()])).length > 0,
     async finishDelivery(id, r) {
-      await sql`
-        update ${T.deliveries} set status = ${r.status}, attempts = ${r.attempts}, status_code = ${r.statusCode ?? null},
-          error = ${r.error ?? null}, response_snippet = ${r.responseSnippet ?? null}, duration_ms = ${r.durationMs ?? null},
-          next_attempt_at = ${r.nextAttemptAt ?? null}, destination_label = ${r.label}, destination_url = ${r.url},
-          updated_at = ${now()}
-        where id = ${id}`;
+      await run(`
+        update ${T.deliveries} set status = $1, attempts = $2, status_code = $3, error = $4, response_snippet = $5,
+          duration_ms = $6, next_attempt_at = $7, destination_label = $8, destination_url = $9, updated_at = $10
+        where id = $11`,
+      [r.status, r.attempts, r.statusCode ?? null, r.error ?? null, r.responseSnippet ?? null, r.durationMs ?? null,
+        r.nextAttemptAt ?? null, r.label, r.url, now(), id]);
     },
-    requeueDelivery: async (id) => (await sql`
-      update ${T.deliveries} set status = 'pending', next_attempt_at = ${now()}, updated_at = ${now()}
-      where id = ${id} and status <> 'sending'`).count === 1,
-    recoverStale: async (cutoff) => (await sql`
-      update ${T.deliveries} set status = 'pending', next_attempt_at = ${now()}
-      where status = 'sending' and updated_at <= ${cutoff}`).count,
+    requeueDelivery: async (id) => (await changed(
+      `update ${T.deliveries} set status = 'pending', next_attempt_at = $1, updated_at = $1 where id = $2 and status <> 'sending'`, [now(), id])) === 1,
+    recoverStale: (cutoff) => changed(
+      `update ${T.deliveries} set status = 'pending', next_attempt_at = $1 where status = 'sending' and updated_at <= $2`, [now(), cutoff]),
 
-    lastPerDestination: (hubId) => sql`
+    lastPerDestination: (hubId) => rows(`
       select d.destination_id, d.status, d.status_code, d.error, d.attempts, d.updated_at
       from ${T.deliveries} d
-      where d.destination_id in (select id from ${T.destinations} where hub_id = ${hubId})
-        and d.updated_at = (select max(x.updated_at) from ${T.deliveries} x where x.destination_id = d.destination_id)`,
+      where d.destination_id in (select id from ${T.destinations} where hub_id = $1)
+        and d.updated_at = (select max(x.updated_at) from ${T.deliveries} x where x.destination_id = d.destination_id)`, [hubId]),
+    // Both counts in one statement and one trip to the database.
     async hubStats(hubId, since) {
-      const [[counts], statuses] = await Promise.all([
-        sql`select count(*) as total, coalesce(sum(is_test), 0) as tests,
-              coalesce(sum(case when received_at >= ${since} then 1 else 0 end), 0) as recent
-            from ${T.events} where hub_id = ${hubId}`,
-        sql`select d.status, count(*) as n from ${T.deliveries} d join ${T.events} e on e.id = d.event_id
-            where e.hub_id = ${hubId} and e.received_at >= ${since} group by d.status`,
-      ]);
+      const result = await rows(`
+        select 'events' as kind, null as status, count(*) as n, coalesce(sum(is_test), 0) as tests,
+               coalesce(sum(case when received_at >= $2 then 1 else 0 end), 0) as recent
+          from ${T.events} where hub_id = $1
+        union all
+        select 'deliveries', d.status, count(*), 0, 0
+          from ${T.deliveries} d join ${T.events} e on e.id = d.event_id
+          where e.hub_id = $1 and e.received_at >= $2 group by d.status`, [hubId, since]);
+      const counts = result.find((r) => r.kind === 'events');
       return {
-        calls: Number(counts.recent), total: Number(counts.total), tests: Number(counts.tests),
-        byStatus: Object.fromEntries(statuses.map((r) => [r.status, Number(r.n)])),
+        calls: Number(counts.recent), total: Number(counts.n), tests: Number(counts.tests),
+        byStatus: Object.fromEntries(result.filter((r) => r.kind === 'deliveries').map((r) => [r.status, Number(r.n)])),
       };
     },
 
     async loginAttempt(ip, windowMs) {
       const ts = now();
-      const [row] = await sql`
-        insert into ${T.logins} as la (ip, count, reset_at) values (${ip}, 1, ${ts + windowMs})
+      const row = await first(`
+        insert into ${T.logins} as la (ip, count, reset_at) values ($1, 1, $2)
         on conflict (ip) do update set
-          count = case when la.reset_at < ${ts} then 1 else la.count + 1 end,
-          reset_at = case when la.reset_at < ${ts} then excluded.reset_at else la.reset_at end
-        returning count`;
+          count = case when la.reset_at < $3 then 1 else la.count + 1 end,
+          reset_at = case when la.reset_at < $3 then excluded.reset_at else la.reset_at end
+        returning count`, [ip, ts + windowMs, ts]);
       return row.count;
     },
     async clearLoginAttempts(ip) {
-      await sql`delete from ${T.logins} where ip = ${ip}`;
+      await run(`delete from ${T.logins} where ip = $1`, [ip]);
     },
   };
   return api;

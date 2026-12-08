@@ -1,6 +1,6 @@
 {
   "name": "onehook",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "One universal webhook link that fans every call out to many company webhooks.",
   "license": "MIT",
   "type": "module",
@@ -23,6 +23,6 @@
   ],
   "optionalDependencies": {
     "@vercel/functions": "^3.12.1",
-    "postgres": "^4.2.0"
+    "pg": "^8.23.1"
   }
 }
