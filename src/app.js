@@ -7,6 +7,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import { openDatabase } from './db.js';
 import { createRelay, storableHeaders, MAX_HOPS } from './relay.js';
 import { validateDestinationUrl, DestinationError } from './net.js';
+import { createAlerts } from './alerts.js';
 
 const SESSION_COOKIE = 'onehook_session';
 const SESSION_TTL_MS = 7 * 86400_000;
@@ -15,6 +16,10 @@ const LOGIN_LIMIT = 10;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 const INGEST_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE', 'GET']);
 const MASKED_HEADERS = new Set(['authorization', 'x-api-key', 'api-key', 'x-auth-token']);
+const GUARD_MODES = new Set(['none', 'header', 'hmac']);
+const GUARD_DEFAULT_HEADER = { header: 'X-OneHook-Secret', hmac: 'X-Signature' };
+const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
+const DAY_MS = 86400_000;
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -35,7 +40,8 @@ const json = (status, payload, headers = {}) => ({
 export async function createApp(config, hooks = {}) {
   const db = await openDatabase(config);
   const log = config.quiet ? () => {} : (msg) => console.log(`[onehook] ${msg}`);
-  const relay = createRelay({ db, config, log });
+  const alerts = createAlerts({ db, config, log });
+  const relay = createRelay({ db, config, log, alerts });
   // On serverless hosts this keeps the invocation alive until the work is done.
   const background = hooks.waitUntil || ((promise) => void promise.catch(() => {}));
   // Leave a margin before the platform cuts the invocation off.
@@ -82,8 +88,22 @@ export async function createApp(config, hooks = {}) {
     created_at: hub.created_at,
     destination_count: hub.destination_count,
     last_event_at: hub.last_event_at ?? null,
+    // Sender check. The secret is shown because whoever runs the dashboard has to paste it into the sender.
+    guard: { mode: hub.guard_mode || 'none', header: hub.guard_header || '', secret: hub.guard_secret || '' },
+    rejected_count: hub.rejected_count || 0,
+    last_rejected_at: hub.last_rejected_at ?? null,
   });
-  const destinationView = (d) => ({ id: d.id, label: d.label, url: d.url, enabled: !!d.enabled, position: d.position });
+  const destinationView = (d) => ({
+    id: d.id, label: d.label, url: d.url, enabled: !!d.enabled, position: d.position,
+    // Paused by OneHook because it kept failing, as opposed to switched off by hand.
+    paused: !d.enabled && d.paused_reason === 'auto',
+    paused_at: d.paused_at ?? null,
+    fail_streak: d.fail_streak || 0,
+  });
+  const alertsView = (a) => ({
+    url: a.url, alert_after: a.alertAfter, pause_after: a.pauseAfter,
+    pause_min_minutes: Math.round((config.pauseMinFailingMs || 0) / 60_000),
+  });
   const deliveryView = (d) => ({
     id: d.id,
     destination_id: d.destination_id,
@@ -113,7 +133,10 @@ export async function createApp(config, hooks = {}) {
   // --- the universal link ------------------------------------------------
   async function acceptEvent(hub, { method, query, headers, body, sourceIp, isTest, only }) {
     // `only` limits a dashboard test to one row, so a new row can be checked without calling the others.
-    const destinations = only ? [only] : (await db.listDestinations(hub.id)).filter((d) => d.enabled);
+    // A real call is also recorded for rows that are paused for failing: it is held there, and sent when the row is resumed.
+    const destinations = only
+      ? [only]
+      : (await db.listDestinations(hub.id)).filter((d) => d.enabled || (!isTest && d.paused_reason === 'auto'));
     const eventId = await db.recordEvent({
       hubId: hub.id,
       method,
@@ -127,7 +150,27 @@ export async function createApp(config, hooks = {}) {
     });
     // The sender gets its answer now; delivery carries on behind it.
     background(relay.drain(config.serverless ? budget() : undefined));
-    return { eventId, destinationCount: destinations.length };
+    return { eventId, destinationCount: only ? 1 : destinations.filter((d) => d.enabled).length };
+  }
+
+  // Is this call from the sender the link expects? Returns the name of a header to keep out of storage, or throws.
+  function checkSender(hub, req, body) {
+    const mode = hub.guard_mode || 'none';
+    if (mode === 'none' || !hub.guard_secret) return null;
+    const name = (hub.guard_header || GUARD_DEFAULT_HEADER[mode]).toLowerCase();
+    const given = String(req.headers[name] ?? '').trim();
+    if (!given) throw new HttpError(401, `This link only accepts calls from its sender. The ${name} header is missing.`);
+    if (mode === 'header') {
+      const bare = name === 'authorization' ? given.replace(/^Bearer\s+/i, '') : given;
+      if (!safeEqual(bare, hub.guard_secret)) throw new HttpError(401, `This link only accepts calls from its sender. The ${name} header does not match.`);
+      return name; // the secret itself is never stored or passed on
+    }
+    // hmac: the sender signs the exact bytes of the body with the shared secret (SHA-256), in hex or base64.
+    const digest = createHmac('sha256', hub.guard_secret).update(body).digest();
+    const claimed = given.replace(/^sha256=/i, '');
+    const matches = safeEqual(claimed.toLowerCase(), digest.toString('hex')) || safeEqual(claimed, digest.toString('base64'));
+    if (!matches) throw new HttpError(401, `This link only accepts calls from its sender. The signature in ${name} does not match the body.`);
+    return null; // the signature stays on the call, so each company can check it too
   }
 
   async function handleIngest(req, token) {
@@ -157,10 +200,22 @@ export async function createApp(config, hooks = {}) {
     }
 
     const body = await req.readBody(config.maxBodyBytes);
+    let headers = req.headers;
+    try {
+      const secretHeader = checkSender(hub, req, body);
+      if (secretHeader) {
+        headers = { ...req.headers };
+        delete headers[secretHeader];
+      }
+    } catch (err) {
+      if (!(err instanceof HttpError)) throw err;
+      background(db.noteRejected(hub.id).catch(() => {}));
+      return json(err.status, { ok: false, error: err.message }, cors);
+    }
     const { eventId, destinationCount } = await acceptEvent(hub, {
       method: req.method,
       query: req.search.replace(/^\?/, ''),
-      headers: req.headers,
+      headers,
       body,
       sourceIp: req.ip,
       isTest: false,
@@ -261,21 +316,28 @@ export async function createApp(config, hooks = {}) {
     if ((m = path.match(/^\/api\/hubs\/([\w-]+)$/))) {
       const hub = await requireHub(m[1]);
       if (method === 'GET') {
-        const since = Date.now() - 86400_000;
+        const since = Date.now() - DAY_MS;
         const [destinations, last, stats] = await Promise.all([db.listDestinations(hub.id), db.lastPerDestination(hub.id), db.hubStats(hub.id, since)]);
         const health = new Map(last.map((d) => [d.destination_id, d]));
+        // Calls each row missed in the last week and could be sent again.
+        const resendable = new Map((await db.resendableCounts(hub.id, Date.now() - 7 * DAY_MS)).map((r) => [r.destination_id, Number(r.n)]));
         const s = stats.byStatus;
         return json(200, {
           hub: hubView(req, { ...hub, destination_count: destinations.length }),
           destinations: destinations.map((d) => {
             const h = health.get(d.id);
-            return { ...destinationView(d), last: h ? { status: h.status, status_code: h.status_code, error: h.error, attempts: h.attempts, at: h.updated_at } : null };
+            return {
+              ...destinationView(d),
+              resendable: resendable.get(d.id) || 0,
+              last: h ? { status: h.status, status_code: h.status_code, error: h.error, attempts: h.attempts, at: h.updated_at } : null,
+            };
           }),
           // Last 24 hours, plus what the getting-started checklist needs.
           stats: {
             calls: stats.calls,
             delivered: s.delivered || 0,
             failed: s.failed || 0,
+            held: s.held || 0,
             retrying: (s.pending || 0) + (s.sending || 0),
             has_test: stats.tests > 0,
             has_real_call: stats.total - stats.tests > 0,
@@ -294,6 +356,25 @@ export async function createApp(config, hooks = {}) {
         await db.deleteHub(hub.id);
         return json(200, { ok: true });
       }
+    }
+
+    // Sender check for one link: off, a secret header, or a signature of the body.
+    if ((m = path.match(/^\/api\/hubs\/([\w-]+)\/guard$/)) && method === 'PUT') {
+      const hub = await requireHub(m[1]);
+      const data = await readJson(req);
+      const mode = String(data.mode || 'none');
+      if (!GUARD_MODES.has(mode)) throw new HttpError(400, 'Choose off, a secret header, or a signature');
+      let header = '';
+      let secret = '';
+      if (mode !== 'none') {
+        header = cleanText(data.header, 64) || GUARD_DEFAULT_HEADER[mode];
+        if (!HEADER_NAME.test(header)) throw new HttpError(400, 'A header name can use letters, digits and dashes only');
+        if (/^(host|content-length|content-type|cookie|connection|user-agent)$/i.test(header)) throw new HttpError(400, `${header} cannot carry the secret. Pick another header name.`);
+        secret = cleanText(data.secret, 200) || randomBytes(24).toString('base64url');
+        if (secret.length < 12) throw new HttpError(400, 'Use a secret of at least 12 characters, or leave it empty to have one made for you');
+      }
+      const updated = await db.updateHubGuard(hub.id, { mode, header, secret });
+      return json(200, { hub: hubView(req, { ...updated, destination_count: await db.countDestinations(hub.id) }) });
     }
 
     if ((m = path.match(/^\/api\/hubs\/([\w-]+)\/rotate$/)) && method === 'POST') {
@@ -320,6 +401,8 @@ export async function createApp(config, hooks = {}) {
           label: data.label === undefined ? destination.label : cleanText(data.label, 80),
           url: data.url === undefined ? destination.url : checkUrl(data.url),
           enabled: data.enabled === undefined ? !!destination.enabled : !!data.enabled,
+          // Switching a row by hand starts it with a clean record.
+          fresh: data.enabled !== undefined,
         });
         return json(200, { destination: destinationView(updated) });
       }
@@ -336,7 +419,7 @@ export async function createApp(config, hooks = {}) {
       const byEvent = new Map(events.map((e) => [e.id, []]));
       for (const d of await db.listDeliveriesForEvents(events.map((e) => e.id))) byEvent.get(d.event_id)?.push(d);
       // A problem is a delivery that failed, or one that has already needed a retry.
-      const hasProblem = (list) => list.some((d) => d.status === 'failed' || (d.attempts > 0 && d.status !== 'delivered' && d.status !== 'cancelled'));
+      const hasProblem = (list) => list.some((d) => d.status === 'failed' || d.status === 'held' || (d.attempts > 0 && d.status !== 'delivered' && d.status !== 'cancelled'));
       const shown = problemsOnly ? events.filter((e) => hasProblem(byEvent.get(e.id))).slice(0, 30) : events;
       return json(200, { events: shown.map((e) => eventView(e, byEvent.get(e.id))) });
     }
@@ -381,6 +464,63 @@ export async function createApp(config, hooks = {}) {
         only: destination,
       });
       return json(200, { ok: true, event_id: eventId, destinations: 1 });
+    }
+
+    // Switch a paused row back on and send it everything it missed while it was down.
+    if ((m = path.match(/^\/api\/destinations\/([\w-]+)\/(resume|resend)$/)) && method === 'POST') {
+      const destination = await db.getDestination(m[1]);
+      if (!destination) throw new HttpError(404, 'That row no longer exists');
+      if (m[2] === 'resume') {
+        await db.updateDestination(destination.id, { label: destination.label, url: destination.url, enabled: true, fresh: true });
+        // An alert said this row was paused. Remember that, so its first delivery is reported as "answering again".
+        if (destination.paused_reason === 'auto') await db.markAlerted(destination.id);
+      } else if (!destination.enabled) {
+        throw new HttpError(400, 'This row is off. Switch it on to send it calls.');
+      }
+      const resent = await db.requeueForDestination(destination.id, Date.now() - 7 * DAY_MS);
+      background(relay.drain(config.serverless ? budget() : undefined));
+      return json(200, { ok: true, resent });
+    }
+
+    // Send a stored call again: to every row that is on, or to one row.
+    if ((m = path.match(/^\/api\/events\/([\w-]+)\/replay$/)) && method === 'POST') {
+      const event = await db.getEvent(m[1]);
+      if (!event) throw new HttpError(404, 'That call is no longer stored, so it cannot be sent again');
+      const data = await readJson(req);
+      let targets;
+      if (data.destination_id) {
+        const one = await db.getDestination(String(data.destination_id));
+        if (!one || one.hub_id !== event.hub_id) throw new HttpError(404, 'That row no longer exists');
+        if (!one.enabled) throw new HttpError(400, 'That row is off. Switch it on to send it calls.');
+        targets = [one];
+      } else {
+        targets = (await db.listDestinations(event.hub_id)).filter((d) => d.enabled);
+        if (targets.length === 0) throw new HttpError(400, 'No rows are on, so there is nowhere to send it');
+      }
+      const sent = await db.addDeliveries(event.id, targets);
+      background(relay.drain(config.serverless ? budget() : undefined));
+      return json(200, { ok: true, event_id: event.id, destinations: sent });
+    }
+
+    if (path === '/api/settings' && method === 'GET') {
+      const a = await alerts.settings();
+      return json(200, { alerts: alertsView(a) });
+    }
+    if (path === '/api/settings' && method === 'PUT') {
+      const data = await readJson(req);
+      const wanted = data.alerts || {};
+      try {
+        const a = await alerts.save({ url: wanted.url, alertAfter: wanted.alert_after, pauseAfter: wanted.pause_after });
+        return json(200, { alerts: alertsView(a) });
+      } catch (err) {
+        if (err instanceof DestinationError) throw new HttpError(400, err.message);
+        throw err;
+      }
+    }
+    if (path === '/api/settings/alerts/test' && method === 'POST') {
+      const result = await alerts.test();
+      if (!result.sent) throw new HttpError(400, `The test alert did not go through. ${result.reason}.`);
+      return json(200, { ok: true });
     }
 
     if ((m = path.match(/^\/api\/events\/([\w-]+)$/)) && method === 'GET') {
@@ -428,6 +568,7 @@ export async function createApp(config, hooks = {}) {
     handle,
     db,
     relay,
+    alerts,
     config,
     adminPassword,
     passwordWasGenerated,

@@ -132,6 +132,45 @@ Details:
 - **Return a company's reply to the sender.** The sender only ever sees OneHook's acknowledgement.
 - **Per-company accounts.** There is one dashboard password. Everyone who has it can see and edit every link.
 
+## Keeping it running
+
+These are for the people who run OneHook, not for the companies on the rows.
+
+### Alerts when a row stops answering
+
+Open **Alerts** in the top bar and paste in one address. When a row fails 3 times in a row, OneHook posts a message there. It posts again if the row is paused, and again when the row is answering. The message is JSON with a `text` field, so a Slack incoming webhook takes it as it is. An n8n, Make or Zapier webhook can read the other fields (`kind`, `link`, `row`, `failures`, `last_error`) and send an email or a text instead.
+
+Test calls never count against a row. A real service often rejects a made-up test body, and that is not an outage.
+
+### A row that keeps failing is paused, and its calls are kept
+
+After 10 failed attempts in a row, and only once the row has been failing for 15 minutes, OneHook switches the row off by itself. A short outage in a busy minute pauses nothing.
+
+While a row is paused, every real call still goes to the other rows as usual. The paused row's copy is stored and marked **Held**. When the company is back, press **Resume** on the row: it is switched on and everything it missed is sent, oldest first.
+
+Both numbers are in the Alerts panel. Set either to 0 to switch it off.
+
+### Sending a call again
+
+- **One call, one row:** open the call and press **Send again** next to the row.
+- **One call, every row:** open the call and press **Send this call again to every row**. The same body, headers and query string go out. Each company can spot the repeat from `X-OneHook-Event-Id`, which stays the same.
+- **Everything a row missed:** when a row has failed calls from the last 7 days, a **Resend** button appears on it.
+
+Call history is kept for `RETENTION_DAYS` (7 by default). A call that has been cleared out cannot be sent again.
+
+### Only accept calls from your sender
+
+Anyone who has the link can send to it. Under the link, open **Only accept calls from your sender** and pick one:
+
+- **Secret header.** The sender adds a header (`X-OneHook-Secret` by default, or `Authorization: Bearer ...`) with a secret you choose. OneHook checks it and removes it before passing the call on, so the companies never see it.
+- **Signature.** For senders that sign each call. The header carries the HMAC-SHA256 of the body, in hex or base64, with or without a `sha256=` prefix. It is passed on, so each company can check it too.
+
+A call that fails the check gets a 401, is not stored and is not passed on. The dashboard shows how many were refused. Put the secret into the sender before you switch the check on, or right after: until the sender has it, its own calls are refused too.
+
+### Giving OneHook a database of its own
+
+If OneHook shares a Postgres database with another app, `scripts/move-database.js` copies its links, rows, settings and call history into a new one. The steps are in [docs/own-database.md](docs/own-database.md).
+
 ## Settings
 
 All settings are environment variables. `.env.example` lists them with defaults.
@@ -155,6 +194,10 @@ All settings are environment variables. `.env.example` lists them with defaults.
 | `DELIVERY_CONCURRENCY` | `10` | Deliveries in flight at once |
 | `RETENTION_DAYS` | `7` | Days of call history to keep (`0` keeps everything) |
 | `MAX_DESTINATIONS_PER_HUB` | `50` | Most rows on one link |
+| `ALERT_WEBHOOK_URL` | empty | Where alerts are posted. A starting value: the Alerts panel overrides it |
+| `ALERT_AFTER_FAILURES` | `3` | Failed attempts in a row before an alert. `0` never alerts. Also set in the Alerts panel |
+| `PAUSE_AFTER_FAILURES` | `10` | Failed attempts in a row before a row is paused. `0` never pauses. Also set in the Alerts panel |
+| `PAUSE_MIN_FAILING_MINUTES` | `15` | A row is only paused once it has been failing for this long |
 | `SESSION_SECRET` | generated | Signs dashboard sessions |
 
 ## Security notes
@@ -210,6 +253,7 @@ Motion is tied to what is happening: a title sequence when a page opens, and a p
 ## Ideas for later
 
 - Signing forwarded calls with a per-row secret
+- Alerts by email without a webhook in between
 - Per-row filters and payload templates
 - Separate accounts per company
 

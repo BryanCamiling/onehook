@@ -101,8 +101,26 @@ end $$;
 `;
 }
 
+// Columns added after the first release. Safe to run again: each statement does nothing if its work is already done.
+function upgradeSql(s) {
+  return `
+select pg_advisory_xact_lock(74110002);
+alter table "${s}".hubs add column if not exists guard_mode text not null default 'none';
+alter table "${s}".hubs add column if not exists guard_header text not null default '';
+alter table "${s}".hubs add column if not exists guard_secret text not null default '';
+alter table "${s}".hubs add column if not exists rejected_count integer not null default 0;
+alter table "${s}".hubs add column if not exists last_rejected_at bigint;
+alter table "${s}".destinations add column if not exists fail_streak integer not null default 0;
+alter table "${s}".destinations add column if not exists failing_since bigint;
+alter table "${s}".destinations add column if not exists alerted smallint not null default 0;
+alter table "${s}".destinations add column if not exists paused_reason text;
+alter table "${s}".destinations add column if not exists paused_at bigint;
+create index if not exists deliveries_destination_idx on "${s}".deliveries (destination_id, updated_at);
+`;
+}
+
 // Turns DATABASE_URL into explicit settings, so that TLS is decided here and not by URL parameters.
-function connectionSettings(config) {
+export function connectionSettings(config) {
   const url = new URL(config.databaseUrl);
   const host = decodeURIComponent(url.hostname);
   const local = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === '';
@@ -192,14 +210,14 @@ export async function openPostgres(config) {
   const now = () => Date.now();
 
   try {
-    // Create the tables on first use. One cheap lookup on later starts.
+    // Create the tables on first use, and add what later versions need. One cheap lookup on later starts.
     const { present, current } = await first(
-      'select to_regclass($1::text) is not null as present, to_regclass($2::text) is not null as current',
-      [`"${schema}".login_attempts`, `"${schema}".deliveries_destination_idx`],
+      `select to_regclass($1::text) is not null as present,
+              exists (select 1 from information_schema.columns where table_schema = $2 and table_name = 'destinations' and column_name = 'paused_at') as current`,
+      [`"${schema}".login_attempts`, schema],
     );
     if (!present) await run(schemaSql(schema));
-    // Installs from before 0.3 lack this index. Adding it is safe to repeat.
-    else if (!current) await run(`create index if not exists deliveries_destination_idx on ${T.deliveries} (destination_id, updated_at)`);
+    if (!present || !current) await run(upgradeSql(schema));
   } catch (err) {
     await pool.end().catch(() => {});
     throw err;
@@ -237,6 +255,11 @@ export async function openPostgres(config) {
     updateHub: (id, { name, enabled }) => first(
       `update ${T.hubs} set name = $1, enabled = $2 where id = $3 returning *`, [name, enabled ? 1 : 0, id]),
     rotateHubToken: (id) => first(`update ${T.hubs} set token = $1 where id = $2 returning *`, [newToken(), id]),
+    updateHubGuard: (id, { mode, header, secret }) => first(
+      `update ${T.hubs} set guard_mode = $1, guard_header = $2, guard_secret = $3 where id = $4 returning *`, [mode, header, secret, id]),
+    async noteRejected(id) {
+      await run(`update ${T.hubs} set rejected_count = rejected_count + 1, last_rejected_at = $1 where id = $2`, [now(), id]);
+    },
     async deleteHub(id) {
       await run(`delete from ${T.hubs} where id = $1`, [id]);
     },
@@ -248,8 +271,30 @@ export async function openPostgres(config) {
       insert into ${T.destinations} (id, hub_id, label, url, enabled, position, created_at)
       values ($1, $2, $3, $4, 1, (select coalesce(max(position), 0) + 1 from ${T.destinations} where hub_id = $2), $5)
       returning *`, [newId(), hubId, label, url, now()]),
-    updateDestination: (id, { label, url, enabled }) => first(
-      `update ${T.destinations} set label = $1, url = $2, enabled = $3 where id = $4 returning *`, [label, url, enabled ? 1 : 0, id]),
+    // `fresh` forgets the row's failure count and any automatic pause: it is being switched by hand.
+    updateDestination: (id, { label, url, enabled, fresh = false }) => first(`
+      update ${T.destinations} set label = $1, url = $2, enabled = $3,
+        fail_streak = case when $5 then 0 else fail_streak end,
+        failing_since = case when $5 then null else failing_since end,
+        alerted = case when $5 then 0 else alerted end,
+        paused_reason = case when $5 then null else paused_reason end,
+        paused_at = case when $5 then null else paused_at end
+      where id = $4 returning *`, [label, url, enabled ? 1 : 0, id, !!fresh]),
+    // One more failed attempt in a row. Returns the row as it now stands, or nothing if the row is off
+    // (an attempt that was already on its way when the row was paused does not add to the count).
+    noteFailure: (id) => first(
+      `update ${T.destinations} set fail_streak = fail_streak + 1, failing_since = coalesce(failing_since, $1) where id = $2 and enabled = 1 returning *`, [now(), id]),
+    // Clears the failure count. True for exactly one caller if an alert was out for this row, so "answering again" is said once.
+    async noteSuccess(id) {
+      const wasAlerted = (await changed(`update ${T.destinations} set alerted = 0 where id = $1 and alerted = 1`, [id])) === 1;
+      await run(`update ${T.destinations} set fail_streak = 0, failing_since = null where id = $1`, [id]);
+      return wasAlerted;
+    },
+    // True for exactly one caller, so an alert about a failing row is sent once.
+    markAlerted: async (id) => (await changed(`update ${T.destinations} set alerted = 1 where id = $1 and alerted = 0`, [id])) === 1,
+    // Switches a row off because it keeps failing. True for exactly one caller.
+    pauseDestination: async (id, reason) => (await changed(
+      `update ${T.destinations} set enabled = 0, paused_reason = $1, paused_at = $2 where id = $3 and enabled = 1`, [reason, now(), id])) === 1,
     async deleteDestination(id) {
       await run(`delete from ${T.destinations} where id = $1`, [id]);
     },
@@ -274,6 +319,17 @@ export async function openPostgres(config) {
         destinations.map(() => newId()), destinations.map((d) => d.id), destinations.map((d) => d.label), destinations.map((d) => d.url),
       ]);
       return eventId;
+    },
+    // Queues a stored call again for the given rows, as new deliveries beside the old ones.
+    async addDeliveries(eventId, destinations) {
+      if (destinations.length === 0) return 0;
+      const ts = now();
+      return changed(`
+        insert into ${T.deliveries}
+          (id, event_id, destination_id, destination_label, destination_url, status, attempts, next_attempt_at, created_at, updated_at)
+        select d.id, $1, d.destination_id, d.label, d.url, 'pending', 0, $2::bigint, $2::bigint, $2::bigint
+        from unnest($3::text[], $4::text[], $5::text[], $6::text[]) as d(id, destination_id, label, url)`,
+      [eventId, ts, destinations.map(() => newId()), destinations.map((d) => d.id), destinations.map((d) => d.label), destinations.map((d) => d.url)]);
     },
     getEvent: (id) => first(`select * from ${T.events} where id = $1`, [id]),
     listEvents: (hubId, limit) => rows(`
@@ -310,7 +366,21 @@ export async function openPostgres(config) {
         r.nextAttemptAt ?? null, r.label, r.url, now(), id]);
     },
     requeueDelivery: async (id) => (await changed(
-      `update ${T.deliveries} set status = 'pending', next_attempt_at = $1, updated_at = $1 where id = $2 and status <> 'sending'`, [now(), id])) === 1,
+      `update ${T.deliveries} set status = 'pending', attempts = 0, next_attempt_at = $1, updated_at = $1 where id = $2 and status <> 'sending'`, [now(), id])) === 1,
+    // Puts every failed or held delivery of a real call for one row, since `since`, back in the queue.
+    // Test calls are left alone, and so is a delivery that the same call has already been sent again after.
+    requeueForDestination: (destinationId, since) => changed(`
+      update ${T.deliveries} d set status = 'pending', attempts = 0, next_attempt_at = $1, updated_at = $1
+      where d.destination_id = $2 and d.status in ('failed', 'held') and d.updated_at >= $3
+        and d.event_id in (select id from ${T.events} where is_test = 0)
+        and not exists (select 1 from ${T.deliveries} n where n.event_id = d.event_id and n.destination_id = d.destination_id and n.created_at > d.created_at)`, [now(), destinationId, since]),
+    // How many deliveries each row of a link could be sent again.
+    resendableCounts: (hubId, since) => rows(`
+      select d.destination_id, count(*) as n from ${T.deliveries} d
+      where d.destination_id in (select id from ${T.destinations} where hub_id = $1) and d.status in ('failed', 'held') and d.updated_at >= $2
+        and d.event_id in (select id from ${T.events} where is_test = 0)
+        and not exists (select 1 from ${T.deliveries} n where n.event_id = d.event_id and n.destination_id = d.destination_id and n.created_at > d.created_at)
+      group by d.destination_id`, [hubId, since]),
     recoverStale: (cutoff) => changed(
       `update ${T.deliveries} set status = 'pending', next_attempt_at = $1 where status = 'sending' and updated_at <= $2`, [now(), cutoff]),
 

@@ -74,6 +74,22 @@ CREATE TABLE IF NOT EXISTS login_attempts (
 );
 `;
 
+// Columns added after the first release. Each is added once, to databases that do not have it yet.
+const ADDED_COLUMNS = [
+  // Sender check: none, a secret header, or an HMAC signature of the body.
+  ['hubs', 'guard_mode', "TEXT NOT NULL DEFAULT 'none'"],
+  ['hubs', 'guard_header', "TEXT NOT NULL DEFAULT ''"],
+  ['hubs', 'guard_secret', "TEXT NOT NULL DEFAULT ''"],
+  ['hubs', 'rejected_count', 'INTEGER NOT NULL DEFAULT 0'],
+  ['hubs', 'last_rejected_at', 'INTEGER'],
+  // Row health: how many attempts in a row have failed, and whether the row was paused because of it.
+  ['destinations', 'fail_streak', 'INTEGER NOT NULL DEFAULT 0'],
+  ['destinations', 'failing_since', 'INTEGER'],
+  ['destinations', 'alerted', 'INTEGER NOT NULL DEFAULT 0'],
+  ['destinations', 'paused_reason', 'TEXT'],
+  ['destinations', 'paused_at', 'INTEGER'],
+];
+
 export function openSqlite(config) {
   let file = ':memory:';
   if (config.dataDir !== ':memory:') {
@@ -82,6 +98,10 @@ export function openSqlite(config) {
   }
   const sql = new DatabaseSync(file);
   sql.exec(SCHEMA);
+  for (const [table, column, type] of ADDED_COLUMNS) {
+    const has = sql.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
+    if (!has) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
 
   const q = (text) => sql.prepare(text);
   const now = () => Date.now();
@@ -100,6 +120,8 @@ export function openSqlite(config) {
     insertHub: q('INSERT INTO hubs (id, name, token, enabled, created_at) VALUES (?, ?, ?, 1, ?)'),
     updateHub: q('UPDATE hubs SET name = ?, enabled = ? WHERE id = ?'),
     rotateHub: q('UPDATE hubs SET token = ? WHERE id = ?'),
+    updateHubGuard: q('UPDATE hubs SET guard_mode = ?, guard_header = ?, guard_secret = ? WHERE id = ?'),
+    noteRejected: q('UPDATE hubs SET rejected_count = rejected_count + 1, last_rejected_at = ? WHERE id = ?'),
     deleteHub: q('DELETE FROM hubs WHERE id = ?'),
 
     listDestinations: q('SELECT * FROM destinations WHERE hub_id = ? ORDER BY position ASC, created_at ASC'),
@@ -108,6 +130,12 @@ export function openSqlite(config) {
     insertDestination: q(`INSERT INTO destinations (id, hub_id, label, url, enabled, position, created_at)
       VALUES (?, ?, ?, ?, 1, (SELECT COALESCE(MAX(position), 0) + 1 FROM destinations WHERE hub_id = ?), ?)`),
     updateDestination: q('UPDATE destinations SET label = ?, url = ?, enabled = ? WHERE id = ?'),
+    clearHealth: q('UPDATE destinations SET fail_streak = 0, failing_since = NULL, alerted = 0, paused_reason = NULL, paused_at = NULL WHERE id = ?'),
+    noteFailure: q('UPDATE destinations SET fail_streak = fail_streak + 1, failing_since = COALESCE(failing_since, ?) WHERE id = ? AND enabled = 1'),
+    noteSuccess: q('UPDATE destinations SET fail_streak = 0, failing_since = NULL WHERE id = ?'),
+    clearAlerted: q('UPDATE destinations SET alerted = 0 WHERE id = ? AND alerted = 1'),
+    markAlerted: q('UPDATE destinations SET alerted = 1 WHERE id = ? AND alerted = 0'),
+    pauseDestination: q('UPDATE destinations SET enabled = 0, paused_reason = ?, paused_at = ? WHERE id = ? AND enabled = 1'),
     deleteDestination: q('DELETE FROM destinations WHERE id = ?'),
 
     insertEvent: q(`INSERT INTO events (id, hub_id, method, query, headers, body, body_size, content_type, source_ip, is_test, received_at)
@@ -126,7 +154,16 @@ export function openSqlite(config) {
     claimDelivery: q(`UPDATE deliveries SET status = 'sending', updated_at = ? WHERE id = ? AND status = 'pending'`),
     finishDelivery: q(`UPDATE deliveries SET status = ?, attempts = ?, status_code = ?, error = ?, response_snippet = ?, duration_ms = ?,
       next_attempt_at = ?, destination_label = ?, destination_url = ?, updated_at = ? WHERE id = ?`),
-    requeueDelivery: q(`UPDATE deliveries SET status = 'pending', next_attempt_at = ?, updated_at = ? WHERE id = ? AND status != 'sending'`),
+    requeueDelivery: q(`UPDATE deliveries SET status = 'pending', attempts = 0, next_attempt_at = ?, updated_at = ? WHERE id = ? AND status != 'sending'`),
+    requeueForDestination: q(`UPDATE deliveries SET status = 'pending', attempts = 0, next_attempt_at = ?, updated_at = ?
+      WHERE destination_id = ? AND status IN ('failed', 'held') AND updated_at >= ?
+        AND event_id IN (SELECT id FROM events WHERE is_test = 0)
+        AND NOT EXISTS (SELECT 1 FROM deliveries n WHERE n.event_id = deliveries.event_id AND n.destination_id = deliveries.destination_id AND n.created_at > deliveries.created_at)`),
+    resendableCounts: q(`SELECT d.destination_id, COUNT(*) AS n FROM deliveries d
+      WHERE d.destination_id IN (SELECT id FROM destinations WHERE hub_id = ?) AND d.status IN ('failed', 'held') AND d.updated_at >= ?
+        AND d.event_id IN (SELECT id FROM events WHERE is_test = 0)
+        AND NOT EXISTS (SELECT 1 FROM deliveries n WHERE n.event_id = d.event_id AND n.destination_id = d.destination_id AND n.created_at > d.created_at)
+      GROUP BY d.destination_id`),
     recoverStale: q(`UPDATE deliveries SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND updated_at <= ?`),
 
     lastPerDestination: q(`SELECT d.destination_id, d.status, d.status_code, d.error, d.attempts, d.updated_at
@@ -186,6 +223,11 @@ export function openSqlite(config) {
       return stmts.getHub.get(id);
     },
     deleteHub: (id) => void stmts.deleteHub.run(id),
+    updateHubGuard(id, { mode, header, secret }) {
+      stmts.updateHubGuard.run(mode, header, secret, id);
+      return stmts.getHub.get(id);
+    },
+    noteRejected: (id) => void stmts.noteRejected.run(now(), id),
 
     listDestinations: (hubId) => stmts.listDestinations.all(hubId),
     getDestination: (id) => stmts.getDestination.get(id) ?? null,
@@ -195,10 +237,28 @@ export function openSqlite(config) {
       stmts.insertDestination.run(id, hubId, label, url, hubId, now());
       return stmts.getDestination.get(id);
     },
-    updateDestination(id, { label, url, enabled }) {
+    // `fresh` forgets the row's failure count and any automatic pause: it is being switched by hand.
+    updateDestination(id, { label, url, enabled, fresh = false }) {
       stmts.updateDestination.run(label, url, enabled ? 1 : 0, id);
+      if (fresh) stmts.clearHealth.run(id);
       return stmts.getDestination.get(id);
     },
+    // One more failed attempt in a row. Returns the row as it now stands, or nothing if the row is off
+    // (an attempt that was already on its way when the row was paused does not add to the count).
+    noteFailure(id) {
+      if (stmts.noteFailure.run(now(), id).changes === 0) return null;
+      return stmts.getDestination.get(id) ?? null;
+    },
+    // Clears the failure count. True for exactly one caller if an alert was out for this row, so "answering again" is said once.
+    noteSuccess(id) {
+      const wasAlerted = stmts.clearAlerted.run(id).changes === 1;
+      stmts.noteSuccess.run(id);
+      return wasAlerted;
+    },
+    // True for exactly one caller, so an alert about a failing row is sent once.
+    markAlerted: (id) => stmts.markAlerted.run(id).changes === 1,
+    // Switches a row off because it keeps failing. True for exactly one caller.
+    pauseDestination: (id, reason) => stmts.pauseDestination.run(reason, now(), id).changes === 1,
     deleteDestination: (id) => void stmts.deleteDestination.run(id),
 
     // Stores the incoming call and one pending delivery per destination, atomically.
@@ -216,6 +276,14 @@ export function openSqlite(config) {
         }
       });
       return eventId;
+    },
+    // Queues a stored call again for the given rows, as new deliveries beside the old ones.
+    addDeliveries(eventId, destinations) {
+      const t = now();
+      transaction(() => {
+        for (const d of destinations) stmts.insertDelivery.run(newId(), eventId, d.id, d.label, d.url, t, t, t);
+      });
+      return destinations.length;
     },
     getEvent: (id) => stmts.getEvent.get(id) ?? null,
     listEvents: (hubId, limit) => stmts.listEvents.all(hubId, limit),
@@ -248,6 +316,11 @@ export function openSqlite(config) {
       );
     },
     requeueDelivery: (id) => stmts.requeueDelivery.run(now(), now(), id).changes === 1,
+    // Puts every failed or held delivery of a real call for one row, since `since`, back in the queue.
+    // Test calls are left alone, and so is a delivery that the same call has already been sent again after.
+    requeueForDestination: (destinationId, since) => stmts.requeueForDestination.run(now(), now(), destinationId, since).changes,
+    // How many deliveries each row of a link could be sent again.
+    resendableCounts: (hubId, since) => stmts.resendableCounts.all(hubId, since),
     // Puts back deliveries left as "sending" by a process that died mid-flight.
     recoverStale: (cutoff) => stmts.recoverStale.run(now(), cutoff).changes,
 

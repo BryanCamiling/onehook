@@ -22,6 +22,7 @@ const state = {
   filter: 'all', // or 'problems'
   open: new Set(), // expanded calls
   details: new Map(), // event id -> headers/body
+  settings: null, // alert address and the two limits
   timer: null,
 };
 let ui = {}; // parts of the page that are refreshed in place
@@ -38,6 +39,10 @@ let following = null; // id of the call being checked every moment until it land
 let staged = null; // a short hold on the "stored" step, so a fast call can still be seen going through
 const liveCalls = new Set(); // calls that arrived while this page was open
 const announced = new Set(); // calls whose result has already been announced
+let alertDraft = null; // what is typed in the Alerts panel and not saved yet
+let alertsOpen = false;
+let guardDraft = null; // sender-check choices for this link that are not saved yet
+let guardOpen = false;
 
 // --- helpers ---------------------------------------------------------------
 
@@ -106,6 +111,12 @@ function ago(ts) {
   return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 const cap = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+const calls = (n) => `${n} ${n === 1 ? 'call' : 'calls'}`;
+// True while someone is typing in a row, the Alerts panel or the sender check. A redraw then would throw their typing away.
+const typing = () => {
+  const el = document.activeElement;
+  return !!el && el.tagName === 'INPUT' && el.type !== 'checkbox' && !!el.closest('.fan, .menu, .guard');
+};
 
 function size(bytes) {
   if (!bytes) return 'no body';
@@ -116,7 +127,7 @@ function size(bytes) {
 function statusKind(status) {
   if (status === 'delivered') return 'ok';
   if (status === 'failed') return 'bad';
-  if (status === 'pending' || status === 'sending') return 'wait';
+  if (status === 'pending' || status === 'sending' || status === 'held') return 'wait';
   return 'none';
 }
 
@@ -124,6 +135,7 @@ function statusText(d) {
   if (d.status === 'delivered') return 'Delivered';
   if (d.status === 'failed') return 'Failed';
   if (d.status === 'cancelled') return 'Skipped';
+  if (d.status === 'held') return 'Held';
   if (d.status === 'sending') return 'Sending';
   if (d.attempts === 0) return 'Queued';
   const wait = Math.max(0, Math.round(((d.next_attempt_at || Date.now()) - Date.now()) / 1000));
@@ -166,7 +178,9 @@ function confirmButton(label, confirmLabel, action, cls = 'btn quiet') {
 }
 
 const brand = () => h('a', { class: 'brand', href: '/' },
-  h('img', { src: BRAND.wordmark, alt: BRAND.client, width: 190, height: 38 }),
+  h('img', { class: 'wordmark', src: BRAND.wordmark, alt: BRAND.client, width: 190, height: 38 }),
+  // The short mark stands in for the wordmark where the top bar is too narrow for it.
+  h('img', { class: 'monogram', src: BRAND.monogram, alt: '', width: 44, height: 22 }),
   h('span', {}, BRAND.product));
 
 const footer = () => h('footer', { class: 'foot' },
@@ -255,7 +269,8 @@ function renderFirstRun() {
 // --- loading -------------------------------------------------------------------
 
 async function loadHubs(selectId) {
-  const { hubs } = await api('GET', '/api/hubs');
+  const [{ hubs }, settings] = await Promise.all([api('GET', '/api/hubs'), state.settings ? null : api('GET', '/api/settings').catch(() => null)]);
+  if (settings) state.settings = settings.alerts;
   state.hubs = hubs;
   if (hubs.length === 0) {
     stopPolling();
@@ -275,6 +290,7 @@ async function loadHub() {
   state.rows = detail.destinations;
   state.stats = detail.stats;
   state.events = log.events;
+  guardDraft = null;
   noteLastCall(log.events);
   seen = new Set(log.events.map((e) => e.id));
   freshCalls.clear();
@@ -295,6 +311,7 @@ function selectHub(id) {
   state.hubId = id;
   state.open.clear();
   state.filter = 'all';
+  guardOpen = false;
   lastCall = null;
   sending = null;
   following = null;
@@ -313,6 +330,7 @@ function topBar() {
       class: 'btn small', type: 'button',
       onclick: () => createHub('Untitled link').then(() => { toast('New link created. Give it a name.'); document.querySelector('.title-input')?.select(); }).catch(fail),
     }, 'New link'),
+    alertsMenu(),
     h('button', { class: 'btn quiet small', type: 'button', onclick: async () => { await api('POST', '/api/logout'); stopPolling(); renderSignIn(); } }, 'Sign out')));
 }
 
@@ -383,7 +401,9 @@ function renderHub() {
       })));
 
   const onRows = state.rows.filter((r) => r.enabled).length;
-  const curl = `curl -X POST "${hub.url}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"hello": "world"}'`;
+  const guard = hub.guard || { mode: 'none' };
+  const secretLine = guard.mode === 'header' ? `  -H "${guard.header}: ${/^authorization$/i.test(guard.header) ? 'Bearer ' : ''}${guard.secret}" \\\n` : '';
+  const curl = `curl -X POST "${hub.url}" \\\n  -H "Content-Type: application/json" \\\n${secretLine}  -d '{"hello": "world"}'`;
   const card = h('section', { class: `linkcard${hub.enabled ? '' : ' paused'}`, 'aria-label': 'Shared webhook link' },
     h('div', { class: 'lab' }, h('span', {}, 'Your shared webhook link'), h('span', {}, hub.enabled ? 'Paste this into the system that sends the webhook' : 'Paused')),
     h('div', { class: 'url', id: 'universal-url' }, hub.url),
@@ -395,8 +415,11 @@ function renderHub() {
     h('details', { class: 'howto' },
       h('summary', {}, 'How to send to this link'),
       h('p', {}, 'Send to it exactly as you would send to any one of the companies. POST, PUT, PATCH, DELETE and GET are passed on with the same body, headers and query string.'),
+      guard.mode === 'header' ? h('p', {}, `This link only accepts calls that carry the ${guard.header} header below. Calls without it are refused.`) : null,
+      guard.mode === 'hmac' ? h('p', {}, `This link only accepts signed calls. The sender signs the body with the shared secret (HMAC-SHA256) and puts the result in the ${guard.header} header, so the plain example below is refused.`) : null,
       h('div', { class: 'code' }, curl),
-      h('button', { class: 'btn small', type: 'button', onclick: () => copy(curl, 'Example copied') }, 'Copy example')));
+      h('button', { class: 'btn small', type: 'button', onclick: () => copy(curl, 'Example copied') }, 'Copy example')),
+    guardBlock());
 
   ui.start = h('div');
   ui.stats = h('div');
@@ -433,6 +456,143 @@ function renderHub() {
   renderLive();
 }
 
+// --- alerts: who is told when a row stops answering -----------------------------------------
+
+function alertsMenu() {
+  const saved = state.settings;
+  if (!saved) return null;
+  if (!alertDraft) alertDraft = { url: saved.url, alert_after: saved.alert_after, pause_after: saved.pause_after };
+  const draft = alertDraft;
+  const note = h('div', { class: 'form-note', role: 'status' });
+  const say = (text, kind = '') => { note.textContent = text; note.className = `form-note ${kind}`; };
+  const count = (key, label) => h('label', { class: 'field count' },
+    h('input', { type: 'number', min: 0, max: 1000, step: 1, inputMode: 'numeric', value: draft[key], oninput: (e) => { draft[key] = e.target.value; } }),
+    h('span', {}, label));
+  const save = async () => {
+    try {
+      const { alerts } = await api('PUT', '/api/settings', { alerts: { url: draft.url.trim(), alert_after: draft.alert_after, pause_after: draft.pause_after } });
+      state.settings = alerts;
+      alertDraft = null;
+      toast(alerts.url ? 'Alert settings saved' : 'Saved. No alert address is set, so nothing is sent.', alerts.url ? 'ok' : '');
+      renderHub();
+    } catch (err) { if (!(err instanceof SignedOut)) say(err.message, 'error'); }
+  };
+  const test = async (e) => {
+    if (draft.url.trim() !== saved.url) return say('Save the address first, then send a test.', 'error');
+    e.target.disabled = true;
+    say('Sending a test alert…');
+    try {
+      await api('POST', '/api/settings/alerts/test');
+      say('Test alert sent. Check that it arrived.', 'saved');
+    } catch (err) { if (!(err instanceof SignedOut)) say(err.message, 'error'); }
+    e.target.disabled = false;
+  };
+  const wait = saved.pause_min_minutes;
+  return h('details', { class: 'menu alerts', open: alertsOpen, ontoggle: (e) => { alertsOpen = e.target.open; } },
+    h('summary', { class: 'btn quiet small' }, h('span', { class: `dot${saved.url ? '' : ' off'}`, title: saved.url ? 'Alerts are on' : 'No alert address yet' }), 'Alerts'),
+    h('div', { class: 'pop form' },
+      h('h3', {}, 'Alerts'),
+      h('p', {}, 'When a row stops answering, OneHook sends one message to this address, and another when the row is back. A Slack incoming webhook works as it is. So does a webhook from n8n, Make or Zapier.'),
+      h('label', { class: 'field' }, h('span', {}, 'Alert address'),
+        h('input', { type: 'url', class: 'mono', value: draft.url, placeholder: 'https://hooks.slack.com/services/…', spellcheck: false, autocapitalize: 'off', oninput: (e) => { draft.url = e.target.value; } })),
+      count('alert_after', 'failed attempts in a row before an alert'),
+      count('pause_after', 'failed attempts in a row before the row is paused'),
+      h('p', { class: 'muted' }, `A paused row keeps its calls and gets them when you resume it.${wait ? ` A row is only paused once it has been failing for ${wait} ${wait === 1 ? 'minute' : 'minutes'}.` : ''} Use 0 to switch either one off.`),
+      h('div', { class: 'form-acts' },
+        h('button', { class: 'btn small solid', type: 'button', onclick: save }, 'Save'),
+        h('button', { class: 'btn small', type: 'button', disabled: !saved.url, onclick: test }, 'Send a test alert')),
+      note));
+}
+
+// --- sender check: only the real sender may use the link ----------------------------------
+
+const GUARD_HEADERS = { header: 'X-OneHook-Secret', hmac: 'X-Signature' };
+
+function guardMeta() {
+  const hub = state.hub;
+  if (!hub || !hub.guard) return '';
+  if (!hub.rejected_count) return hub.guard.mode === 'none' ? '' : 'No calls refused so far.';
+  return `${calls(hub.rejected_count)} refused, the last one ${ago(hub.last_rejected_at)}.`;
+}
+
+function newSecret() {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function guardBlock() {
+  ui.guard = h('details', { class: 'howto guard', open: guardOpen, ontoggle: (e) => { guardOpen = e.target.open; } });
+  paintGuard();
+  return ui.guard;
+}
+
+function paintGuard() {
+  const hub = state.hub;
+  const saved = hub.guard || { mode: 'none', header: '', secret: '' };
+  if (!guardDraft) guardDraft = { ...saved };
+  const draft = guardDraft;
+  const on = saved.mode !== 'none';
+  const changed = () => draft.mode !== saved.mode || (draft.mode !== 'none' && (draft.header.trim() !== saved.header || draft.secret.trim() !== saved.secret));
+  const note = h('div', { class: 'form-note', role: 'status' });
+
+  const pick = (mode) => {
+    if (draft.mode === mode) return;
+    // Moving between the two kinds swaps the usual header name, unless a name of your own was typed.
+    if (mode !== 'none' && (!draft.header || Object.values(GUARD_HEADERS).includes(draft.header))) draft.header = GUARD_HEADERS[mode];
+    if (mode !== 'none' && !draft.secret) draft.secret = newSecret();
+    draft.mode = mode;
+    paintGuard();
+  };
+  const save = async () => {
+    try {
+      const body = draft.mode === 'none' ? { mode: 'none' } : { mode: draft.mode, header: draft.header.trim(), secret: draft.secret.trim() };
+      const { hub: updated } = await api('PUT', `/api/hubs/${hub.id}/guard`, body);
+      state.hub = updated;
+      guardDraft = null;
+      toast(updated.guard.mode === 'none' ? 'Sender check is off. Anyone with the link can send.' : 'Sender check is on. Calls without the secret are refused.', updated.guard.mode === 'none' ? '' : 'ok');
+      renderHub();
+    } catch (err) {
+      if (err instanceof SignedOut) return;
+      note.textContent = err.message;
+      note.className = 'form-note error';
+    }
+  };
+
+  const saveButton = h('button', { class: 'btn small solid', type: 'button', disabled: !changed(), onclick: save }, draft.mode === 'none' ? 'Switch off' : on ? 'Save changes' : 'Switch on');
+  const copyButton = h('button', { class: 'btn small quiet', type: 'button', disabled: !draft.secret, onclick: () => copy(draft.secret.trim(), 'Secret copied') }, 'Copy secret');
+  // Typing changes what the buttons can do. They are updated in place, never redrawn under the cursor.
+  const sync = () => { saveButton.disabled = !changed(); copyButton.disabled = !draft.secret.trim(); };
+  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Sender check' },
+    [['none', 'Off'], ['header', 'Secret header'], ['hmac', 'Signature']].map(([mode, label]) => h('button', { type: 'button', 'aria-pressed': String(draft.mode === mode), onclick: () => pick(mode) }, label)));
+  const about = {
+    none: 'Off. Anyone who has the link can send to it.',
+    header: 'The sender adds this header to every call. OneHook checks it, then removes it, so the companies never see your secret.',
+    hmac: 'For senders that sign each call. The header carries the HMAC-SHA256 of the body, in hex or base64. It is passed on, so each company can check it too.',
+  }[draft.mode];
+  const fields = draft.mode === 'none' ? null : h('div', { class: 'guard-fields' },
+    h('label', { class: 'field' }, h('span', {}, 'Header name'),
+      h('input', { type: 'text', value: draft.header, maxLength: 64, spellcheck: false, autocapitalize: 'off', oninput: (e) => { draft.header = e.target.value; sync(); } })),
+    h('label', { class: 'field' }, h('span', {}, draft.mode === 'hmac' ? 'Signing secret' : 'Secret'),
+      h('input', { type: 'text', class: 'mono', value: draft.secret, maxLength: 200, spellcheck: false, autocapitalize: 'off', oninput: (e) => { draft.secret = e.target.value; sync(); } })),
+    h('div', { class: 'form-acts' },
+      h('button', { class: 'btn small quiet', type: 'button', onclick: () => { draft.secret = newSecret(); paintGuard(); } }, 'Make a new secret'),
+      copyButton));
+  ui.guardMeta = h('span', { class: 'muted' }, guardMeta());
+
+  ui.guard.replaceChildren(...[
+    h('summary', {}, 'Only accept calls from your sender ', h('span', { class: `pill ${on ? 'ok' : 'none'}` }, on ? (saved.mode === 'hmac' ? 'On, signature' : 'On, secret header') : 'Off')),
+    h('p', {}, 'The link is a secret in its own right, but anyone it leaks to could send fake calls to every row. Switch this on and OneHook answers 401 to any call that does not come from your sender.'),
+    seg,
+    h('p', { class: 'muted' }, about),
+    fields,
+    !on && draft.mode !== 'none' ? h('p', { class: 'muted' }, 'Put the header and secret into the sender before or right after you switch this on. Until the sender has them, its calls are refused. Test calls from this page are never checked.') : null,
+    h('div', { class: 'form-acts' },
+      saveButton,
+      ui.guardMeta),
+    note,
+  ].filter(Boolean));
+}
+
 // --- the progress bar: where the newest call has got to ---------------------------------
 
 // Built once per draw and then updated in place, so the bar can move instead of jumping.
@@ -456,6 +616,7 @@ function progressOf(call) {
   const moving = all.filter((d) => d.status === 'sending' || (d.status === 'pending' && !d.attempts));
   const retrying = all.filter((d) => d.status === 'pending' && d.attempts > 0);
   const stopped = all.filter((d) => d.status === 'failed' || d.status === 'cancelled');
+  const held = all.filter((d) => d.status === 'held');
   const rows = (n) => `${n} ${n === 1 ? 'row' : 'rows'}`;
   const what = call.is_test ? 'Test call' : 'Call';
   if (all.length === 0) return { settled: true, good: false, mode: 'part', pct: 100, step: 2, label: `${what} received and stored. No rows were on, so it was not passed on.` };
@@ -469,6 +630,7 @@ function progressOf(call) {
   const trouble = [
     retrying.length ? `${names(retrying)} will be tried again.` : '',
     stopped.length ? `${names(stopped)} did not get it.` : '',
+    held.length ? `${names(held)} ${held.length === 1 ? 'is' : 'are'} paused, so ${held.length === 1 ? 'its copy is' : 'their copies are'} held until you resume.` : '',
   ].filter(Boolean).join(' ');
   return { settled: true, good: false, mode: stopped.length ? 'bad' : 'part', pct: 100, step: 3, label: `${what} delivered to ${delivered.length} of ${rows(all.length)}. ${trouble}` };
 }
@@ -531,7 +693,8 @@ function renderLive() {
       h('div', { class: 'stat' }, figure('delivered', s.delivered), h('span', {}, 'Deliveries made')),
       h('div', { class: `stat${s.retrying ? ' wait' : ''}` }, figure('retrying', s.retrying), h('span', {}, 'Waiting to retry')),
       h('div', { class: `stat${s.failed ? ' bad' : ''}` }, figure('failed', s.failed), h('span', {}, 'Deliveries failed'))),
-    h('p', { class: 'caption' }, 'Last 24 hours, test calls included.'));
+    h('p', { class: 'caption' }, 'Last 24 hours, test calls included.', s.held ? ` ${calls(s.held)} held for paused rows.` : ''));
+  if (ui.guardMeta) ui.guardMeta.textContent = guardMeta();
 
   for (const r of state.rows) {
     const pill = healthPill(r);
@@ -636,6 +799,7 @@ async function sendTest(path = `/api/hubs/${state.hubId}/test`, label = 'Sending
 // --- rows --------------------------------------------------------------------------
 
 function healthPill(r) {
+  if (r.paused) return h('span', { class: 'pill bad', title: 'OneHook paused this row because it kept failing' }, h('i'), 'Paused, not answering');
   if (!r.enabled) return h('span', { class: 'pill none' }, 'Off');
   const last = r.last;
   if (!last) return h('span', { class: 'pill none' }, 'No calls yet');
@@ -668,10 +832,40 @@ function rowCard(r, number) {
     }
   };
 
-  const card = h('div', { class: `row${r.enabled ? '' : ' off'}` });
+  const card = h('div', { class: `row${r.enabled ? '' : ' off'}${r.paused ? ' paused' : ''}` });
   const health = h('div', { class: 'health' }, healthPill(r));
   ui.health.set(r.id, health);
   const name = r.label || `row ${number}`;
+  const missed = r.resendable || 0;
+  // After a resume or a resend: look again now, redraw, and keep looking while the calls go out.
+  const after = async () => { await refresh(true); renderHub(); soon(); };
+  const hold = r.paused
+    ? h('div', { class: 'row-hold', role: 'status' },
+      h('span', {},
+        `Paused after ${r.fail_streak} failed ${r.fail_streak === 1 ? 'attempt' : 'attempts'} in a row${r.paused_at ? ` (${ago(r.paused_at)})` : ''}. `,
+        missed ? `${calls(missed)} ${missed === 1 ? 'is' : 'are'} waiting for it.` : 'Nothing is waiting for it.'),
+      h('button', {
+        class: 'btn small solid', type: 'button',
+        onclick: async (e) => {
+          e.target.disabled = true;
+          try {
+            const { resent } = await api('POST', `/api/destinations/${r.id}/resume`);
+            toast(resent ? `${cap(name)} is back on. Sending the ${calls(resent)} it missed.` : `${cap(name)} is back on.`, 'ok');
+          } catch (err) { fail(err); }
+          after();
+        },
+      }, missed ? `Resume and send ${missed === 1 ? 'it' : `all ${missed}`}` : 'Resume'))
+    : null;
+  const resend = r.enabled && missed
+    ? h('span', { title: `${cap(name)} did not get ${calls(missed)} in the last 7 days` },
+      confirmButton(`Resend ${missed}`, `Send ${missed === 1 ? 'the missed call' : `the ${missed} missed calls`} again?`, async () => {
+        try {
+          const { resent } = await api('POST', `/api/destinations/${r.id}/resend`);
+          toast(`Sending ${calls(resent)} to ${name} again`);
+        } catch (err) { fail(err); }
+        after();
+      }, 'btn quiet small'))
+    : null;
   const toggleText = h('span', {}, r.enabled ? 'On' : 'Off');
   const toggle = h('input', {
     type: 'checkbox', checked: r.enabled, 'aria-label': `${name}: receive calls`,
@@ -684,13 +878,14 @@ function rowCard(r, number) {
     },
   });
 
-  card.append(
+  card.append(...[
     h('div', { class: 'num', title: `Row ${number}` }, String(number).padStart(2, '0')),
     h('div', { class: 'c-label' }, h('input', { type: 'text', value: r.label, placeholder: 'Company name', maxLength: 80, 'aria-label': `Row ${number} company name`, onchange: (e) => save({ label: e.target.value }) })),
     h('div', { class: 'c-url' }, h('input', { type: 'url', class: 'url', value: r.url, placeholder: 'https://…', spellcheck: false, autocapitalize: 'off', 'aria-label': `Row ${number} webhook URL`, onchange: (e) => save({ url: e.target.value }, e.target) })),
     health,
     h('label', { class: 'switch' }, toggle, h('i'), toggleText),
     h('div', { class: 'acts' },
+      resend,
       h('button', {
         class: 'btn quiet small', type: 'button', title: 'Send a test call to this row only',
         onclick: async () => {
@@ -705,7 +900,9 @@ function rowCard(r, number) {
         } catch (err) { fail(err); }
         renderHub();
       }, 'btn quiet small')),
-    note);
+    hold,
+    note,
+  ].filter(Boolean));
   return card;
 }
 
@@ -787,6 +984,7 @@ function callDetail(event) {
             },
           }, 'Send again')
         : null),
+    d.status === 'held' ? h('div', { class: 'muted' }, 'This row is paused. Its copy is kept and goes out when you resume the row.') : null,
     h('div', { class: 'delivery-url' }, d.url),
     d.error ? h('div', { class: 'delivery-error' }, d.error) : null,
     h('div', { class: 'muted' },
@@ -811,7 +1009,20 @@ function callDetail(event) {
         h('summary', { class: 'muted' }, `Headers and source (${event.source_ip || 'unknown address'})`),
         h('pre', { class: 'payload' }, Object.entries(detail.headers).map(([k, v]) => `${k}: ${v}`).join('\n') || '(none)')));
   }
-  return h('div', { class: `call-detail${opening === event.id ? ' opening' : ''}` }, deliveries, payload);
+  const again = h('div', { class: 'again' },
+    h('button', {
+      class: 'btn small', type: 'button',
+      onclick: async (e) => {
+        e.target.disabled = true;
+        try {
+          const { destinations } = await api('POST', `/api/events/${event.id}/replay`, {});
+          toast(`Sending this call again to ${destinations === 1 ? 'the 1 row' : `the ${destinations} rows`} that ${destinations === 1 ? 'is' : 'are'} on`);
+          soon();
+        } catch (err) { fail(err); e.target.disabled = false; }
+      },
+    }, 'Send this call again to every row'),
+    h('span', { class: 'muted' }, 'The same body, headers and query string, to each row that is on now.'));
+  return h('div', { class: `call-detail${opening === event.id ? ' opening' : ''}` }, deliveries, again, payload);
 }
 
 function prettify(text, contentType) {
@@ -860,16 +1071,18 @@ async function refreshNow(force) {
       // A call nobody pressed a button for (a real one) is followed the same way as a test.
       if (lastCall && liveCalls.has(lastCall.id) && !following && !progressOf(lastCall).settled) follow(lastCall.id);
     };
-    const sameRows = detail.destinations.length === state.rows.length && detail.destinations.every((d, i) => d.id === state.rows[i].id);
+    const rowKey = (d) => `${d.id} ${d.enabled} ${!!d.paused} ${d.resendable || 0}`;
+    const sameRows = detail.destinations.length === state.rows.length && detail.destinations.every((d, i) => rowKey(d) === rowKey(state.rows[i]));
     state.stats = detail.stats;
     state.events = log.events;
+    state.hub = { ...state.hub, rejected_count: detail.hub.rejected_count, last_rejected_at: detail.hub.last_rejected_at };
     if (!sameRows) {
-      // Rows changed somewhere else. Redraw, unless someone is typing in a row right now.
+      // Rows changed somewhere else, or one was paused. Redraw, unless someone is typing right now.
       state.rows = detail.destinations;
       state.hub = detail.hub;
-      if (!document.activeElement || !document.activeElement.closest('.fan')) { renderHub(); return announce(); }
+      if (!typing()) { renderHub(); return announce(); }
     } else {
-      detail.destinations.forEach((d, i) => { state.rows[i].last = d.last; });
+      detail.destinations.forEach((d, i) => { state.rows[i].last = d.last; state.rows[i].fail_streak = d.fail_streak; });
     }
     // Skip the redraw when nothing changed, so open details and scroll positions stay put.
     const moving = log.events.some((e) => e.deliveries.some((d) => d.status === 'pending' || d.status === 'sending'));

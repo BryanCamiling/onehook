@@ -52,7 +52,7 @@ export function buildTargetUrl(destinationUrl, incomingQuery) {
 // Worth another try: the far end was unreachable, busy, or broken. A 4xx means "your request is wrong" — retrying won't help.
 const isRetryable = (status) => status === 408 || status === 425 || status === 429 || status >= 500;
 
-export function createRelay({ db, config, log = () => {} }) {
+export function createRelay({ db, config, log = () => {}, alerts = null }) {
   const inflight = new Set();
   let stopped = false;
   let draining = null;
@@ -75,6 +75,10 @@ export function createRelay({ db, config, log = () => {} }) {
       return db.finishDelivery(delivery.id, { ...base, attempts: delivery.attempts, status: 'cancelled', error: 'Destination was removed before delivery' });
     }
     if (!destination.enabled && !event.is_test) {
+      // A row that was paused for failing keeps its calls, so they can be sent once it is back.
+      if (destination.paused_reason === 'auto') {
+        return db.finishDelivery(delivery.id, { ...base, attempts: delivery.attempts, status: 'held', error: 'Held: this row is paused after repeated failures. Resume the row to send it.' });
+      }
       return db.finishDelivery(delivery.id, { ...base, attempts: delivery.attempts, status: 'cancelled', error: 'Destination was turned off before delivery' });
     }
 
@@ -85,7 +89,7 @@ export function createRelay({ db, config, log = () => {} }) {
     headers['x-onehook-delivery-id'] = delivery.id;
     headers['x-onehook-attempt'] = String(attempts);
     headers['x-onehook-hops'] = String(incomingHops + 1);
-    if (!headers['user-agent']) headers['user-agent'] = 'OneHook/0.2';
+    if (!headers['user-agent']) headers['user-agent'] = 'OneHook/0.5';
 
     let outcome;
     try {
@@ -115,7 +119,18 @@ export function createRelay({ db, config, log = () => {} }) {
     }
 
     if (outcome.ok) {
-      return db.finishDelivery(delivery.id, { ...base, status: 'delivered', statusCode: outcome.statusCode, responseSnippet: outcome.snippet, durationMs: outcome.durationMs });
+      await db.finishDelivery(delivery.id, { ...base, status: 'delivered', statusCode: outcome.statusCode, responseSnippet: outcome.snippet, durationMs: outcome.durationMs });
+      return trackHealth(destination, event, outcome);
+    }
+    const paused = await trackHealth(destination, event, outcome);
+    if (paused) {
+      // The row has just been paused. This call waits with the rest instead of using up its retries.
+      await db.finishDelivery(delivery.id, {
+        ...base, status: 'held', statusCode: outcome.statusCode, responseSnippet: outcome.snippet, durationMs: outcome.durationMs,
+        error: `Held: this row was paused after repeated failures. Last error: ${outcome.error}`,
+      });
+      log(`row "${base.label || base.url}" was paused after ${paused.fail_streak} failed attempts in a row`);
+      return undefined;
     }
     const canRetry = outcome.retry && attempts < config.maxAttempts;
     const delays = config.retryDelaysSec;
@@ -130,6 +145,40 @@ export function createRelay({ db, config, log = () => {} }) {
       nextAttemptAt: canRetry ? Date.now() + delaySec * 1000 : null,
     });
     log(`delivery ${delivery.id} to "${base.label || base.url}" failed (attempt ${attempts}): ${outcome.error}${canRetry ? `; retrying in ${delaySec}s` : ''}`);
+  }
+
+  // Keeps count of failed attempts in a row for each row, and acts when the count crosses a line:
+  // first an alert, then a pause. Returns the row if this attempt is the one that paused it.
+  // Test calls never count against a row (a real service often rejects a made-up test body),
+  // but a test that gets through does clear the count.
+  async function trackHealth(destination, event, outcome) {
+    try {
+      if (outcome.ok) {
+        if (destination.fail_streak > 0 || destination.alerted) {
+          const wasAlerted = await db.noteSuccess(destination.id);
+          if (wasAlerted && alerts) await alerts.rowRecovered(destination);
+        }
+        return null;
+      }
+      if (event.is_test || !destination.enabled) return null;
+      const row = await db.noteFailure(destination.id);
+      if (!row) return null;
+      const limits = alerts ? await alerts.settings() : { alertAfter: 0, pauseAfter: 0 };
+      const failingFor = Date.now() - (row.failing_since || Date.now());
+      if (limits.pauseAfter && row.fail_streak >= limits.pauseAfter && failingFor >= (config.pauseMinFailingMs || 0)) {
+        if (await db.pauseDestination(row.id, 'auto')) {
+          if (alerts) await alerts.rowPaused(row, outcome.error);
+          return row;
+        }
+        return null;
+      }
+      if (limits.alertAfter && row.fail_streak >= limits.alertAfter && !row.alerted && (await db.markAlerted(row.id))) {
+        if (alerts) await alerts.rowFailing(row, outcome.error);
+      }
+    } catch (err) {
+      log(`could not update the health of "${destination.label || destination.url}": ${err.message}`);
+    }
+    return null;
   }
 
   function spawn(delivery) {

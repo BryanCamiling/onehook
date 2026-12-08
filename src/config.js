@@ -39,6 +39,14 @@ export function loadConfig(overrides = {}) {
     concurrency: Math.max(1, int(env.DELIVERY_CONCURRENCY, 10)),
     retentionDays: int(env.RETENTION_DAYS, 7),
     maxDestinationsPerHub: int(env.MAX_DESTINATIONS_PER_HUB, 50),
+    // Where to send an alert when a row stops answering. Slack incoming webhooks work, and so does anything that takes a JSON POST.
+    // These three are starting values; the Alerts panel in the dashboard overrides them.
+    alertWebhookUrl: env.ALERT_WEBHOOK_URL || '',
+    alertAfterFailures: int(env.ALERT_AFTER_FAILURES, 3),
+    // Failed attempts in a row before a row is paused and its calls are held. 0 never pauses.
+    pauseAfterFailures: int(env.PAUSE_AFTER_FAILURES, 10),
+    // ...and it must also have been failing for at least this long, so a short outage during a busy minute pauses nothing.
+    pauseMinFailingMs: int(env.PAUSE_MIN_FAILING_MINUTES, 15) * 60_000,
     // Seconds to wait before attempt 2, 3, 4... The last value repeats.
     retryDelaysSec: (env.RETRY_DELAYS_SEC || '10,60,300,1800,7200')
       .split(',')
