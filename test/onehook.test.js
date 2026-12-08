@@ -958,6 +958,60 @@ test('a call shows what kind it is, and a company can say whether it acted on it
   assert.equal(detail.stats.failed, 0);
 });
 
+test('a row can take only some kinds of call, or every kind but some', async () => {
+  const nexgen = await receiver();
+  const corporate = await receiver();
+  const { data: { hub } } = await ctx.api('POST', '/api/hubs', { name: 'Split' });
+  const { data: { destination: a } } = await ctx.api('POST', `/api/hubs/${hub.id}/destinations`, { label: 'NexGen', url: nexgen.url });
+  const { data: { destination: b } } = await ctx.api('POST', `/api/hubs/${hub.id}/destinations`, { label: 'Corporate', url: corporate.url });
+  assert.deepEqual(a.takes, { mode: 'all', events: [] });
+
+  const only = await ctx.api('PATCH', `/api/destinations/${a.id}`, { takes: { mode: 'only', events: 'Estimate.Completed, estimate.option.approval_status_changed' } });
+  assert.deepEqual(only.data.destination.takes, { mode: 'only', events: ['estimate.completed', 'estimate.option.approval_status_changed'] });
+  await ctx.api('PATCH', `/api/destinations/${b.id}`, { takes: { mode: 'except', events: ['estimate.completed'] } });
+  assert.equal((await ctx.api('PATCH', `/api/destinations/${b.id}`, { takes: { mode: 'only', events: '' } })).status, 400);
+  assert.equal((await ctx.api('PATCH', `/api/destinations/${b.id}`, { takes: { mode: 'sometimes' } })).status, 400);
+
+  const send = async (body, type = 'application/json') => {
+    const ack = await (await fetch(hub.url, { method: 'POST', headers: { 'content-type': type }, body })).json();
+    await ctx.app.relay.idle();
+    return ack;
+  };
+  const counts = () => [nexgen.calls.length, corporate.calls.length];
+
+  const completed = await send('{"event":"estimate.completed","estimate":{"id":"e1"}}');
+  assert.equal(completed.destinations, 1);
+  assert.deepEqual(counts(), [1, 0], 'a completed estimate goes to NexGen only');
+  await send('{"event":"estimate.updated"}');
+  assert.deepEqual(counts(), [1, 1], 'an update goes to Corporate only');
+  await send('{"event":"estimate.option.approval_status_changed"}');
+  assert.deepEqual(counts(), [2, 2], 'an approval goes to both: NexGen takes it and Corporate does not leave it out');
+  await send('{"foo":"bar"}');
+  await send('plain text', 'text/plain');
+  assert.deepEqual(counts(), [2, 4], 'a call that does not name its kind only goes to the row that takes everything but a list');
+
+  // A test from the dashboard checks the connection, so it goes to every row that is on.
+  await ctx.api('POST', `/api/hubs/${hub.id}/test`);
+  await ctx.app.relay.idle();
+  assert.deepEqual(counts(), [3, 5]);
+
+  // Sending a stored call again to every row follows the same rules; naming one row sends it there whatever the rule.
+  assert.equal((await ctx.api('POST', `/api/events/${completed.event_id}/replay`, {})).data.destinations, 1);
+  await ctx.app.relay.idle();
+  assert.deepEqual(counts(), [4, 5]);
+  await ctx.api('POST', `/api/events/${completed.event_id}/replay`, { destination_id: b.id });
+  await ctx.app.relay.idle();
+  assert.deepEqual(counts(), [4, 6]);
+
+  const log = (await ctx.api('GET', `/api/hubs/${hub.id}/events`)).data.events;
+  assert.deepEqual(log.find((e) => e.label === 'estimate.updated').deliveries.map((d) => d.label), ['Corporate']);
+
+  // Back to everything.
+  assert.deepEqual((await ctx.api('PATCH', `/api/destinations/${a.id}`, { takes: { mode: 'all' } })).data.destination.takes, { mode: 'all', events: [] });
+  await send('{"event":"estimate.updated"}');
+  assert.deepEqual(counts(), [5, 7]);
+});
+
 test('address, URL and routing helpers', () => {
   for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', '::', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1', '::ffff:7f00:1']) {
     assert.equal(isPrivateAddress(ip), true, ip);

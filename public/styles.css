@@ -266,6 +266,11 @@ details.menu .pop.form .btn { width: auto; justify-content: center; }
 .row .acts { display: flex; gap: 2px; align-items: center; }
 .row-note { grid-column: 2 / -1; font-size: 13px; margin-top: -2px; }
 .row-note.error { color: var(--bad); }
+/* Which kinds of call a row is sent: one line when a rule is set, a small form while it is changed. */
+.row-rule { grid-column: 2 / -1; display: flex; gap: 8px 14px; align-items: center; flex-wrap: wrap; font-size: 13px; color: var(--ink2); border-top: 1px solid var(--hair2); padding-top: 8px; margin-top: 1px; }
+.row-rule b { font: 400 12.5px var(--mono); color: var(--ink); overflow-wrap: anywhere; }
+.row-rule.open input { flex: 1 1 280px; }
+.row-rule.open .muted { flex-basis: 100%; }
 /* A row OneHook paused because it kept failing: what is waiting for it, and the way back. */
 /* A row wears the result of the last call it was sent: sage if it got it, terracotta if it did not, sand while it is on its way. */
 .row.got { box-shadow: inset 4px 0 0 var(--ok); border-color: rgba(155, 180, 127, 0.45); background-image: linear-gradient(90deg, rgba(155, 180, 127, 0.11), rgba(155, 180, 127, 0) 38%); }
@@ -447,9 +452,12 @@ pre.payload { margin: 0; background: var(--pit); border: 1px solid var(--hair2);
   .row > .health { grid-row: 3; grid-column: 1 / 3; }
   .row > .switch { grid-row: 3; grid-column: 3; justify-self: end; }
   .row > .acts { grid-row: 4; grid-column: 1 / -1; justify-content: flex-end; border-top: 1px solid var(--hair2); padding-top: 6px; }
-  .row > .row-hold { grid-row: 5; grid-column: 1 / -1; }
+  .row > .row-rule { grid-row: 5; grid-column: 1 / -1; }
+  .row-rule .seg { display: flex; width: 100%; }
+  .row-rule .seg button { flex: 1; padding-inline: 6px; letter-spacing: 0.12em; }
+  .row > .row-hold { grid-row: 6; grid-column: 1 / -1; }
   .row > .row-hold .btn { width: 100%; }
-  .row > .row-note { grid-row: 6; grid-column: 1 / -1; }
+  .row > .row-note { grid-row: 7; grid-column: 1 / -1; }
   .guard-fields { grid-template-columns: 1fr; }
   .guard .seg { display: flex; }
   .guard .seg button { flex: 1; padding-inline: 8px; letter-spacing: 0.14em; }

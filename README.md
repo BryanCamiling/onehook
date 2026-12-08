@@ -142,6 +142,12 @@ Each row takes a colour from the last call it was sent: a green edge if the comp
 
 A company can say so in its reply. If the reply is JSON with `"acted": true` or `"acted": false` (and an optional `"did"` or `"reason"`), OneHook shows **Triggered** in green or **Not triggered** in red for that row, with the reason. An n8n workflow can do this with a Respond to Webhook node placed right after the step that decides whether the call is one it handles. When the body of a call names its event (`"event": "estimate.completed"`), the call log shows that name too.
 
+### Sending each kind of call to the right row only
+
+By default every row is sent every call. Press **Rules** on a row to change that: the row can be sent **only** the kinds you list, or **every kind except** the ones you list. The kind is the `event` named in the body of a call, such as `estimate.completed`. Two rows can share a link this way without both acting on the same call: one takes only `estimate.completed`, the other takes everything except it.
+
+A call that does not name its kind only goes to rows that take every call, or every call but a list. Test calls from the dashboard go to every row that is on, whatever its rule, because they test the connection. A call the rule left out shows as **Not sent** for that row in the call log.
+
 ### Alerts when a row stops answering
 
 Open **Alerts** in the top bar and paste in one address. When a row fails 3 times in a row, OneHook posts a message there. It posts again if the row is paused, and again when the row is answering. The message is JSON with a `text` field, so a Slack incoming webhook takes it as it is. An n8n, Make or Zapier webhook can read the other fields (`kind`, `link`, `row`, `failures`, `last_error`) and send an email or a text instead.

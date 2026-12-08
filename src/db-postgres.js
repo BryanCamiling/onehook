@@ -117,6 +117,8 @@ alter table "${s}".destinations add column if not exists paused_reason text;
 alter table "${s}".destinations add column if not exists paused_at bigint;
 create index if not exists deliveries_destination_idx on "${s}".deliveries (destination_id, updated_at);
 alter table "${s}".events add column if not exists label text;
+alter table "${s}".destinations add column if not exists filter_mode text not null default 'all';
+alter table "${s}".destinations add column if not exists filter_events text not null default '';
 `;
 }
 
@@ -214,7 +216,7 @@ export async function openPostgres(config) {
     // Create the tables on first use, and add what later versions need. One cheap lookup on later starts.
     const { present, current } = await first(
       `select to_regclass($1::text) is not null as present,
-              exists (select 1 from information_schema.columns where table_schema = $2 and table_name = 'events' and column_name = 'label') as current`,
+              exists (select 1 from information_schema.columns where table_schema = $2 and table_name = 'destinations' and column_name = 'filter_events') as current`,
       [`"${schema}".login_attempts`, schema],
     );
     if (!present) await run(schemaSql(schema));
@@ -281,6 +283,8 @@ export async function openPostgres(config) {
         paused_reason = case when $5 then null else paused_reason end,
         paused_at = case when $5 then null else paused_at end
       where id = $4 returning *`, [label, url, enabled ? 1 : 0, id, !!fresh]),
+    updateDestinationFilter: (id, mode, events) => first(
+      `update ${T.destinations} set filter_mode = $1, filter_events = $2 where id = $3 returning *`, [mode, events, id]),
     // One more failed attempt in a row. Returns the row as it now stands, or nothing if the row is off
     // (an attempt that was already on its way when the row was paused does not add to the count).
     noteFailure: (id) => first(

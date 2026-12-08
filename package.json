@@ -1,6 +1,6 @@
 {
   "name": "onehook",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "One universal webhook link that fans every call out to many company webhooks.",
   "license": "MIT",
   "type": "module",

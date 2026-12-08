@@ -43,6 +43,8 @@ let alertDraft = null; // what is typed in the Alerts panel and not saved yet
 let alertsOpen = false;
 let guardDraft = null; // sender-check choices for this link that are not saved yet
 let guardOpen = false;
+const ruleOpen = new Set(); // rows whose "which calls" editor is open
+const ruleDraft = new Map(); // row id -> the rule being typed and not saved yet
 
 // --- helpers ---------------------------------------------------------------
 
@@ -817,6 +819,63 @@ async function sendTest(path = `/api/hubs/${state.hubId}/test`, label = 'Sending
 
 // --- rows --------------------------------------------------------------------------
 
+// True if this row's rule lets a call of this kind through. Mirrors the server.
+function rowTakes(r, label) {
+  const rule = r.takes || { mode: 'all', events: [] };
+  if (rule.mode === 'all') return true;
+  const listed = rule.events.includes(String(label || '').toLowerCase());
+  return rule.mode === 'only' ? listed : !listed;
+}
+
+// Which kinds of call a row is sent: shown as one line when a rule is set, and as a small form while it is being changed.
+function ruleStrip(r, name) {
+  const saved = r.takes || { mode: 'all', events: [] };
+  const open = ruleOpen.has(r.id);
+  if (!open && saved.mode === 'all') return null;
+  if (!open) {
+    return h('div', { class: 'row-rule' },
+      h('span', {}, saved.mode === 'only' ? 'Only sent: ' : 'Sent every call except: ', h('b', {}, saved.events.join(', '))),
+      h('button', { class: 'btn quiet small', type: 'button', onclick: () => { ruleOpen.add(r.id); renderHub(); } }, 'Change'));
+  }
+  let draft = ruleDraft.get(r.id);
+  if (!draft) { draft = { mode: saved.mode, events: saved.events.join(', ') }; ruleDraft.set(r.id, draft); }
+  const close = () => { ruleOpen.delete(r.id); ruleDraft.delete(r.id); };
+  const note = h('div', { class: 'form-note', role: 'status' });
+  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': `${name}: which calls it is sent` },
+    [['all', 'Every call'], ['only', 'Only these'], ['except', 'All except these']].map(([mode, label]) => h('button', {
+      type: 'button', 'aria-pressed': String(draft.mode === mode), onclick: () => { draft.mode = mode; renderHub(); },
+    }, label)));
+  const input = draft.mode === 'all' ? null : h('input', {
+    type: 'text', class: 'mono', value: draft.events, placeholder: 'estimate.completed, estimate.updated', spellcheck: false, autocapitalize: 'off',
+    'aria-label': `${name}: kinds of call, separated by commas`, oninput: (e) => { draft.events = e.target.value; },
+  });
+  const seen = [...new Set(state.events.map((e) => e.label).filter(Boolean))].slice(0, 8);
+  const save = async () => {
+    try {
+      const { destination } = await api('PATCH', `/api/destinations/${r.id}`, { takes: { mode: draft.mode, events: draft.events } });
+      Object.assign(r, destination);
+      close();
+      toast(destination.takes.mode === 'all' ? `${cap(name)} is sent every call again` : `Rule saved for ${name}`, 'ok');
+      renderHub();
+    } catch (err) {
+      if (err instanceof SignedOut) return;
+      note.textContent = err.message;
+      note.className = 'form-note error';
+    }
+  };
+  return h('div', { class: 'row-rule open' }, ...[
+    seg,
+    input,
+    h('div', { class: 'form-acts' },
+      h('button', { class: 'btn small solid', type: 'button', onclick: save }, 'Save'),
+      h('button', { class: 'btn small quiet', type: 'button', onclick: () => { close(); renderHub(); } }, 'Cancel')),
+    h('span', { class: 'muted' }, draft.mode === 'all'
+      ? 'This row is sent every call that reaches the link.'
+      : `The kind is the "event" named in the body of a call. Test calls from this page always go to every row.${seen.length ? ` Seen on this link: ${seen.join(', ')}.` : ''}`),
+    note,
+  ].filter(Boolean));
+}
+
 // The colour a whole row takes from the last call it was sent: got it, did not get it, or still being sent.
 function rowTone(r) {
   if (r.paused) return 'missed';
@@ -925,6 +984,10 @@ function rowCard(r, number) {
     h('div', { class: 'acts' },
       resend,
       h('button', {
+        class: 'btn quiet small', type: 'button', title: 'Choose which kinds of call this row is sent',
+        onclick: () => { if (ruleOpen.has(r.id)) { ruleOpen.delete(r.id); ruleDraft.delete(r.id); } else ruleOpen.add(r.id); renderHub(); },
+      }, 'Rules'),
+      h('button', {
         class: 'btn quiet small', type: 'button', title: 'Send a test call to this row only',
         onclick: async () => {
           await sendTest(`/api/destinations/${r.id}/test`, `Sending a test call to ${name} only`);
@@ -938,6 +1001,7 @@ function rowCard(r, number) {
         } catch (err) { fail(err); }
         renderHub();
       }, 'btn quiet small')),
+    ruleStrip(r, name),
     hold,
     note,
   ].filter(Boolean));
@@ -992,6 +1056,12 @@ function callItem(event) {
   const chips = event.deliveries.length
     ? event.deliveries.map((d) => h('span', { class: `pill ${kindOf(d)}`, title: d.error || d.reason || '' }, `${d.label || 'Unnamed row'}: ${statusText(d)}`))
     : [h('span', { class: 'pill none' }, 'No rows were on')];
+  if (!event.is_test) {
+    const sentTo = new Set(event.deliveries.map((d) => d.destination_id));
+    for (const r of state.rows) {
+      if (r.enabled && !sentTo.has(r.id) && !rowTakes(r, event.label)) chips.push(h('span', { class: 'pill none', title: 'Left out by this row’s rule, as the rule stands now' }, `${r.label || 'Unnamed row'}: Not sent`));
+    }
+  }
   const summary = h('button', {
     class: 'call-summary', type: 'button', 'aria-expanded': String(isOpen),
     onclick: () => {
@@ -1112,7 +1182,7 @@ async function refreshNow(force) {
       // A call nobody pressed a button for (a real one) is followed the same way as a test.
       if (lastCall && liveCalls.has(lastCall.id) && !following && !progressOf(lastCall).settled) follow(lastCall.id);
     };
-    const rowKey = (d) => `${d.id} ${d.enabled} ${!!d.paused} ${d.resendable || 0}`;
+    const rowKey = (d) => `${d.id} ${d.enabled} ${!!d.paused} ${d.resendable || 0} ${d.takes ? `${d.takes.mode}:${d.takes.events}` : ''}`;
     const sameRows = detail.destinations.length === state.rows.length && detail.destinations.every((d, i) => rowKey(d) === rowKey(state.rows[i]));
     state.stats = detail.stats;
     state.events = log.events;

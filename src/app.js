@@ -15,6 +15,9 @@ const LOGIN_WINDOW_MS = 15 * 60_000;
 const LOGIN_LIMIT = 10;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 const INGEST_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE', 'GET']);
+const FILTER_MODES = new Set(['all', 'only', 'except']);
+// "estimate.completed, Estimate.Updated" -> ['estimate.completed', 'estimate.updated']; at most 40 names of 80 characters.
+const eventList = (text) => [...new Set(String(text || '').split(/[\s,;]+/).map((x) => x.trim().toLowerCase().slice(0, 80)).filter(Boolean))].slice(0, 40);
 const MASKED_HEADERS = new Set(['authorization', 'x-api-key', 'api-key', 'x-auth-token']);
 const GUARD_MODES = new Set(['none', 'header', 'hmac']);
 const GUARD_DEFAULT_HEADER = { header: 'X-OneHook-Secret', hmac: 'X-Signature' };
@@ -99,7 +102,16 @@ export async function createApp(config, hooks = {}) {
     paused: !d.enabled && d.paused_reason === 'auto',
     paused_at: d.paused_at ?? null,
     fail_streak: d.fail_streak || 0,
+    // Which kinds of call this row is sent: all of them, only the named ones, or all but the named ones.
+    takes: { mode: FILTER_MODES.has(d.filter_mode) ? d.filter_mode : 'all', events: eventList(d.filter_events) },
   });
+  // True if a call of this kind should go to this row. Calls whose body does not name a kind only go to rows that take everything, or everything but a list.
+  const takes = (d, label) => {
+    const mode = FILTER_MODES.has(d.filter_mode) ? d.filter_mode : 'all';
+    if (mode === 'all') return true;
+    const listed = eventList(d.filter_events).includes(String(label || '').toLowerCase());
+    return mode === 'only' ? listed : !listed;
+  };
   const alertsView = (a) => ({
     url: a.url, alert_after: a.alertAfter, pause_after: a.pauseAfter,
     pause_min_minutes: Math.round((config.pauseMinFailingMs || 0) / 60_000),
@@ -160,9 +172,13 @@ export async function createApp(config, hooks = {}) {
   async function acceptEvent(hub, { method, query, headers, body, sourceIp, isTest, only }) {
     // `only` limits a dashboard test to one row, so a new row can be checked without calling the others.
     // A real call is also recorded for rows that are paused for failing: it is held there, and sent when the row is resumed.
+    const label = labelOf(body, headers['content-type']);
+    // A real call only goes to the rows that take its kind. A test from the dashboard goes to every row that is on.
     const destinations = only
       ? [only]
-      : (await db.listDestinations(hub.id)).filter((d) => d.enabled || (!isTest && d.paused_reason === 'auto'));
+      : (await db.listDestinations(hub.id))
+        .filter((d) => d.enabled || (!isTest && d.paused_reason === 'auto'))
+        .filter((d) => isTest || takes(d, label));
     const eventId = await db.recordEvent({
       hubId: hub.id,
       method,
@@ -172,7 +188,7 @@ export async function createApp(config, hooks = {}) {
       contentType: String(headers['content-type'] || ''),
       sourceIp,
       isTest,
-      label: labelOf(body, headers['content-type']),
+      label,
       destinations,
     });
     // The sender gets its answer now; delivery carries on behind it.
@@ -431,6 +447,13 @@ export async function createApp(config, hooks = {}) {
           // Switching a row by hand starts it with a clean record.
           fresh: data.enabled !== undefined,
         });
+        if (data.takes !== undefined) {
+          const mode = String((data.takes && data.takes.mode) || 'all');
+          if (!FILTER_MODES.has(mode)) throw new HttpError(400, 'Choose every call, only some kinds, or every call except some kinds');
+          const events = mode === 'all' ? [] : eventList(Array.isArray(data.takes.events) ? data.takes.events.join(',') : data.takes.events);
+          if (mode !== 'all' && events.length === 0) throw new HttpError(400, 'Name at least one kind of call, for example estimate.completed');
+          return json(200, { destination: destinationView(await db.updateDestinationFilter(destination.id, mode, events.join(','))) });
+        }
         return json(200, { destination: destinationView(updated) });
       }
       if (method === 'DELETE') {
@@ -521,7 +544,7 @@ export async function createApp(config, hooks = {}) {
         if (!one.enabled) throw new HttpError(400, 'That row is off. Switch it on to send it calls.');
         targets = [one];
       } else {
-        targets = (await db.listDestinations(event.hub_id)).filter((d) => d.enabled);
+        targets = (await db.listDestinations(event.hub_id)).filter((d) => d.enabled && takes(d, event.label));
         if (targets.length === 0) throw new HttpError(400, 'No rows are on, so there is nowhere to send it');
       }
       const sent = await db.addDeliveries(event.id, targets);

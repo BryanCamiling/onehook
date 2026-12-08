@@ -90,6 +90,9 @@ const ADDED_COLUMNS = [
   ['destinations', 'paused_at', 'INTEGER'],
   // What kind of call it was, when the body says so (Housecall Pro's "event", for example).
   ['events', 'label', 'TEXT'],
+  // Which kinds of call a row is sent: all, only the listed ones, or all except the listed ones.
+  ['destinations', 'filter_mode', "TEXT NOT NULL DEFAULT 'all'"],
+  ['destinations', 'filter_events', "TEXT NOT NULL DEFAULT ''"],
 ];
 
 export function openSqlite(config) {
@@ -136,6 +139,7 @@ export function openSqlite(config) {
     noteFailure: q('UPDATE destinations SET fail_streak = fail_streak + 1, failing_since = COALESCE(failing_since, ?) WHERE id = ? AND enabled = 1'),
     noteSuccess: q('UPDATE destinations SET fail_streak = 0, failing_since = NULL WHERE id = ?'),
     clearAlerted: q('UPDATE destinations SET alerted = 0 WHERE id = ? AND alerted = 1'),
+    updateDestinationFilter: q('UPDATE destinations SET filter_mode = ?, filter_events = ? WHERE id = ?'),
     markAlerted: q('UPDATE destinations SET alerted = 1 WHERE id = ? AND alerted = 0'),
     pauseDestination: q('UPDATE destinations SET enabled = 0, paused_reason = ?, paused_at = ? WHERE id = ? AND enabled = 1'),
     deleteDestination: q('DELETE FROM destinations WHERE id = ?'),
@@ -243,6 +247,10 @@ export function openSqlite(config) {
     updateDestination(id, { label, url, enabled, fresh = false }) {
       stmts.updateDestination.run(label, url, enabled ? 1 : 0, id);
       if (fresh) stmts.clearHealth.run(id);
+      return stmts.getDestination.get(id);
+    },
+    updateDestinationFilter(id, mode, events) {
+      stmts.updateDestinationFilter.run(mode, events, id);
       return stmts.getDestination.get(id);
     },
     // One more failed attempt in a row. Returns the row as it now stands, or nothing if the row is off
