@@ -1,7 +1,16 @@
 // OneHook dashboard. No framework, no build step.
 
-const REPO_URL = 'https://github.com/BryanCamiling/onehook';
-const CI_URL = 'https://creativeisaac.co';
+// Whose dashboard this is, and who built it. Change these, the files in /brand and the
+// colours at the top of styles.css to dress OneHook for someone else.
+const BRAND = {
+  product: 'OneHook',
+  client: 'NextGen Partners',
+  wordmark: '/brand/nextgen-wordmark.svg',
+  monogram: '/brand/nextgen-monogram.svg',
+  poweredBy: 'Creative ISAAC',
+  poweredByUrl: 'https://creativeisaac.co',
+};
+const calm = window.matchMedia('(prefers-reduced-motion: reduce)');
 const root = document.getElementById('app');
 const toastEl = document.getElementById('toast');
 
@@ -18,6 +27,13 @@ const state = {
   timer: null,
 };
 let ui = {}; // parts of the page that are refreshed in place
+let opened = false; // the title sequence has played
+let cutNext = false; // dissolve into the next draw (changing links)
+let seen = null; // calls already on screen for this link and filter
+let opening = null; // the call whose details were just opened
+const freshCalls = new Set(); // calls that arrived while watching, not drawn yet
+const lastHealth = new Map(); // row id -> what its health pill last said
+const shown = { calls: 0, delivered: 0, retrying: 0, failed: 0 }; // numbers currently on screen
 
 // --- helpers ---------------------------------------------------------------
 
@@ -151,28 +167,51 @@ function confirmButton(label, confirmLabel, action, cls = 'btn quiet') {
 }
 
 const brand = () => h('a', { class: 'brand', href: '/' },
-  h('img', { src: '/favicon.svg', alt: '' }),
-  h('span', {}, h('b', {}, 'OneHook'), h('small', {}, 'by Creative ISAAC')));
+  h('img', { src: BRAND.wordmark, alt: BRAND.client, width: 190, height: 38 }),
+  h('span', {}, BRAND.product));
+
+const powered = () => h('a', { class: 'powered', href: BRAND.poweredByUrl, target: '_blank', rel: 'noopener' },
+  h('span', {}, 'Powered by'), ciMark(), h('b', {}, BRAND.poweredBy));
 
 const footer = () => h('footer', { class: 'foot' },
-  ciMark(),
-  h('span', {}, 'OneHook is open source, built by ', h('a', { href: CI_URL, target: '_blank', rel: 'noopener' }, 'Creative ISAAC'), '.'),
-  h('a', { class: 'sp', href: REPO_URL, target: '_blank', rel: 'noopener' }, 'View the code'));
+  h('img', { src: BRAND.monogram, alt: '', width: 46, height: 20 }),
+  h('span', {}, `${BRAND.product} for ${BRAND.client}`),
+  powered());
+
+// The picture on the sign-in page: one line in, a row for each company, and the call going out to all of them.
+function signalMap() {
+  const ys = [20, 60, 100, 140, 180];
+  const branch = (y) => (y === 100 ? 'M232 100H604' : `M232 100C330 100 330 ${y} 428 ${y}H604`);
+  const box = document.createElement('div');
+  box.innerHTML = `<svg class="signal" viewBox="0 0 660 200" aria-hidden="true">
+    <path class="wire" pathLength="100" d="M0 100H232"/>
+    ${ys.map((y) => `<path class="wire out" pathLength="100" d="${branch(y)}"/>`).join('')}
+    <path class="run in" pathLength="100" d="M0 100H232"/>
+    ${ys.map((y, i) => `<path class="run out o${i + 1}" pathLength="100" d="${branch(y)}"/>`).join('')}
+    ${ys.map((y, i) => `<circle class="end o${i + 1}" cx="610" cy="${y}" r="2.6"/><text x="624" y="${y + 3}">0${i + 1}</text>`).join('')}
+    <circle class="hub" cx="232" cy="100" r="5"/>
+    <text x="0" y="88">your link</text>
+  </svg>`;
+  return box.firstChild;
+}
 
 // --- sign in and first run ---------------------------------------------------
 
 function gate(form) {
   root.replaceChildren(h('div', { class: 'gate' },
     h('div', { class: 'left' },
+      h('i', { class: 'mat t' }), h('i', { class: 'mat b' }),
       h('div', {}, brand()),
       h('div', {},
-        h('h1', {}, 'One link in. Every company gets the call.'),
-        h('p', {}, 'Put each company’s webhook in a row. OneHook gives you one link, and passes every call on to all of them, unchanged.')),
-      h('div', { class: 'by' }, ciMark(), h('span', {}, 'Built by Creative ISAAC'))),
-    h('main', { class: 'right', id: 'main' }, form)));
+        h('h1', {}, ['One link in.', 'Every company', 'gets the call.'].map((line) => h('span', { class: 'ln' }, h('span', {}, `${line} `)))),
+        h('p', { class: 'lede' }, `Put each company’s webhook in a row. ${BRAND.product} gives you one link, and passes every call on to all of them, unchanged.`),
+        signalMap()),
+      h('div', {}, powered())),
+    h('main', { class: 'right', id: 'main' }, h('div', { class: 'panel' }, form, h('div', { class: 'by-m' }, powered())))));
 }
 
 function renderSignIn() {
+  opened = false;
   const error = h('div', { class: 'form-error', role: 'alert' });
   const password = h('input', { type: 'password', id: 'pw', autocomplete: 'current-password', required: true });
   const reveal = h('button', {
@@ -184,7 +223,7 @@ function renderSignIn() {
       reveal.setAttribute('aria-pressed', String(show));
     },
   }, 'Show');
-  const submit = h('button', { class: 'btn navy', type: 'submit' }, 'Sign in');
+  const submit = h('button', { class: 'btn solid', type: 'submit' }, 'Sign in');
   gate(h('form', {
     onsubmit: async (e) => {
       e.preventDefault();
@@ -214,7 +253,7 @@ function renderFirstRun() {
     h('h2', {}, 'Create your first shared link'),
     h('p', { class: 'muted' }, 'Name it after the call it carries. You can rename it later.'),
     h('label', { class: 'field', for: 'first-name' }, h('span', {}, 'Link name'), name),
-    h('button', { class: 'btn navy', type: 'submit' }, 'Create link')));
+    h('button', { class: 'btn solid', type: 'submit' }, 'Create link')));
   name.focus();
 }
 
@@ -241,6 +280,9 @@ async function loadHub() {
   state.rows = detail.destinations;
   state.stats = detail.stats;
   state.events = log.events;
+  seen = new Set(log.events.map((e) => e.id));
+  freshCalls.clear();
+  for (const key of Object.keys(shown)) shown[key] = 0;
   renderHub();
   startPolling();
 }
@@ -257,6 +299,7 @@ function selectHub(id) {
   state.hubId = id;
   state.open.clear();
   state.filter = 'all';
+  cutNext = true;
   remember('onehook.hub', id);
   loadHub().catch(fail);
 }
@@ -264,7 +307,7 @@ function selectHub(id) {
 // --- page ------------------------------------------------------------------------
 
 function topBar() {
-  return h('header', { class: 'bar on-dark' }, h('div', { class: 'in' },
+  return h('header', { class: 'bar' }, h('div', { class: 'in' },
     brand(),
     h('button', {
       class: 'btn small', type: 'button',
@@ -284,6 +327,12 @@ function linkTabs() {
 function renderHub() {
   const hub = state.hub;
   ui = { health: new Map() };
+  // The title sequence plays on the first draw only; every later draw is instant.
+  root.classList.toggle('intro', !opened);
+  root.classList.toggle('cut', opened && cutNext);
+  if (!opened) setTimeout(() => root.classList.remove('intro'), 2800);
+  opened = true;
+  cutNext = false;
 
   const title = h('input', {
     class: 'title-input', type: 'text', value: hub.name, maxLength: 80, 'aria-label': 'Link name',
@@ -335,11 +384,11 @@ function renderHub() {
 
   const onRows = state.rows.filter((r) => r.enabled).length;
   const curl = `curl -X POST "${hub.url}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"hello": "world"}'`;
-  const card = h('section', { class: `linkcard on-dark${hub.enabled ? '' : ' paused'}`, 'aria-label': 'Shared webhook link' },
+  const card = h('section', { class: `linkcard${hub.enabled ? '' : ' paused'}`, 'aria-label': 'Shared webhook link' },
     h('div', { class: 'lab' }, h('span', {}, 'Your shared webhook link'), h('span', {}, hub.enabled ? 'Paste this into the system that sends the webhook' : 'Paused')),
     h('div', { class: 'url', id: 'universal-url' }, hub.url),
     h('div', { class: 'acts' },
-      h('button', { class: 'btn gold', type: 'button', onclick: () => copy(hub.url, 'Link copied') }, 'Copy link'),
+      h('button', { class: 'btn solid', type: 'button', onclick: () => copy(hub.url, 'Link copied') }, 'Copy link'),
       h('button', { class: 'btn', type: 'button', disabled: !hub.enabled || onRows === 0, onclick: sendTest }, 'Send test call'),
       h('span', { class: 'note' }, !hub.enabled ? 'Resume the link to send a test.' : onRows === 0 ? 'Add a row to send a test.' : `Goes to ${onRows === 1 ? 'the 1 row' : `all ${onRows} rows`} that ${onRows === 1 ? 'is' : 'are'} on.`)),
     h('details', { class: 'howto' },
@@ -354,20 +403,21 @@ function renderHub() {
   ui.calls = h('div', { id: 'calls' });
 
   const fan = h('ol', { class: 'fan', 'aria-label': 'Where each call goes' },
-    state.rows.map((r, i) => h('li', {}, rowCard(r, i + 1))),
+    state.rows.map((r, i) => h('li', { 'data-id': r.id }, rowCard(r, i + 1))),
     h('li', { class: 'add' }, addRow(state.rows.length + 1)));
+  [...fan.children].forEach((li, i) => li.style.setProperty('--i', i));
 
   const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Filter calls' },
     [['all', 'All'], ['problems', 'Problems']].map(([key, label]) => h('button', {
       type: 'button', 'aria-pressed': String(state.filter === key),
-      onclick: async () => { if (state.filter === key) return; state.filter = key; state.open.clear(); await refresh(true); renderHub(); },
+      onclick: async () => { if (state.filter === key) return; state.filter = key; state.open.clear(); seen = null; await refresh(true); renderHub(); },
     }, label)));
 
   root.replaceChildren(...[
     topBar(),
     linkTabs(),
     h('main', { class: 'shell', id: 'main' },
-      h('div', { class: 'title-row' }, title, h('span', { class: `pill ${hub.enabled ? 'ok' : 'none'}` }, h('i'), hub.enabled ? 'Receiving calls' : 'Paused'), settings),
+      h('div', { class: 'title-row' }, title, h('span', { class: `pill ${hub.enabled ? 'ok live' : 'none'}` }, h('i'), hub.enabled ? 'Receiving calls' : 'Paused'), settings),
       ui.start,
       card,
       h('h2', { class: 'sr' }, 'Where each call goes'),
@@ -390,15 +440,73 @@ function renderLive() {
 
   ui.stats.replaceChildren(
     h('div', { class: 'stats' },
-      h('div', { class: 'stat' }, h('b', {}, s.calls), h('span', {}, 'Calls received')),
-      h('div', { class: 'stat' }, h('b', {}, s.delivered), h('span', {}, 'Deliveries made')),
-      h('div', { class: `stat${s.retrying ? ' wait' : ''}` }, h('b', {}, s.retrying), h('span', {}, 'Waiting to retry')),
-      h('div', { class: `stat${s.failed ? ' bad' : ''}` }, h('b', {}, s.failed), h('span', {}, 'Deliveries failed'))),
+      h('div', { class: 'stat' }, figure('calls', s.calls), h('span', {}, 'Calls received')),
+      h('div', { class: 'stat' }, figure('delivered', s.delivered), h('span', {}, 'Deliveries made')),
+      h('div', { class: `stat${s.retrying ? ' wait' : ''}` }, figure('retrying', s.retrying), h('span', {}, 'Waiting to retry')),
+      h('div', { class: `stat${s.failed ? ' bad' : ''}` }, figure('failed', s.failed), h('span', {}, 'Deliveries failed'))),
     h('p', { class: 'caption' }, 'Last 24 hours, test calls included.'));
 
-  for (const r of state.rows) ui.health.get(r.id)?.replaceChildren(healthPill(r));
+  for (const r of state.rows) {
+    const pill = healthPill(r);
+    const says = `${pill.className} ${r.last ? r.last.status : ''}`;
+    if (lastHealth.has(r.id) && lastHealth.get(r.id) !== says) pill.classList.add('changed');
+    lastHealth.set(r.id, says);
+    ui.health.get(r.id)?.replaceChildren(pill);
+  }
   renderStart();
   renderCalls();
+}
+
+// A number that counts to its new value instead of jumping there.
+function figure(key, value) {
+  const el = h('b', {}, value);
+  const from = shown[key];
+  if (from === value || calm.matches) { shown[key] = value; return el; }
+  el.textContent = from;
+  const start = performance.now() + (root.classList.contains('intro') ? 1300 : 0);
+  const ms = Math.min(900, 320 + Math.abs(value - from) * 40);
+  const step = (now) => {
+    if (!el.isConnected) return; // redrawn meanwhile; the new one carries on from shown[key]
+    const k = Math.min(1, Math.max(0, (now - start) / ms));
+    shown[key] = Math.round(from + (value - from) * (1 - (1 - k) ** 3));
+    el.textContent = shown[key];
+    if (k < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+  return el;
+}
+
+// A call arrived: light runs along the link, then a bead travels down the strand to each row it went to.
+function pulse(ids) {
+  const fan = document.querySelector('.fan');
+  const card = document.querySelector('.linkcard');
+  if (!fan || !card || calm.matches || document.hidden) return;
+  card.classList.remove('hit');
+  void card.offsetWidth;
+  card.classList.add('hit');
+  const across = parseFloat(getComputedStyle(fan).paddingLeft) - parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--strand'));
+  for (const li of fan.querySelectorAll(':scope > li[data-id]')) {
+    if (ids && !ids.has(li.dataset.id)) continue;
+    const down = li.offsetTop + 32;
+    const total = down + across;
+    const end = `translate(${across}px, ${down}px)`;
+    const bead = h('i', { class: 'bead' });
+    fan.append(bead);
+    bead.animate([
+      { transform: 'translate(0, 0) scale(0.4)', opacity: 0, offset: 0 },
+      { transform: `translate(0, ${Math.min(10, down / 4)}px) scale(1)`, opacity: 1, offset: 0.06 },
+      { transform: `translate(0, ${down}px)`, opacity: 1, offset: Math.min(0.9, Math.max(0.1, down / total)) },
+      { transform: end, opacity: 1, offset: 0.96 },
+      { transform: `${end} scale(2.4)`, opacity: 0, offset: 1 },
+    ], { duration: Math.min(1500, 420 + total * 1.7), delay: 380, easing: 'cubic-bezier(0.45, 0.05, 0.3, 1)', fill: 'backwards' }).onfinish = () => {
+      bead.remove();
+      const row = li.querySelector('.row');
+      if (!row) return;
+      row.classList.remove('hit');
+      void row.offsetWidth;
+      row.classList.add('hit');
+    };
+  }
 }
 
 function renderStart() {
@@ -478,7 +586,7 @@ function rowCard(r, number) {
   });
 
   card.append(
-    h('div', { class: 'num', title: `Row ${number}` }, number),
+    h('div', { class: 'num', title: `Row ${number}` }, String(number).padStart(2, '0')),
     h('div', { class: 'c-label' }, h('input', { type: 'text', value: r.label, placeholder: 'Company name', maxLength: 80, 'aria-label': `Row ${number} company name`, onchange: (e) => save({ label: e.target.value }) })),
     h('div', { class: 'c-url' }, h('input', { type: 'url', class: 'url', value: r.url, placeholder: 'https://…', spellcheck: false, autocapitalize: 'off', 'aria-label': `Row ${number} webhook URL`, onchange: (e) => save({ url: e.target.value }, e.target) })),
     health,
@@ -529,10 +637,10 @@ function addRow(number) {
   label.addEventListener('keydown', onEnter);
   url.addEventListener('keydown', onEnter);
   return h('div', { class: 'row' },
-    h('div', { class: 'num', 'aria-hidden': 'true' }, number),
+    h('div', { class: 'num', 'aria-hidden': 'true' }, String(number).padStart(2, '0')),
     h('div', { class: 'c-label' }, label),
     h('div', { class: 'c-url' }, url),
-    h('div', { class: 'acts' }, h('button', { class: 'btn navy', type: 'button', onclick: submit }, 'Add row')),
+    h('div', { class: 'acts' }, h('button', { class: 'btn solid', type: 'button', onclick: submit }, 'Add row')),
     note);
 }
 
@@ -557,8 +665,9 @@ function callItem(event) {
   const summary = h('button', {
     class: 'call-summary', type: 'button', 'aria-expanded': String(isOpen),
     onclick: () => {
-      if (isOpen) state.open.delete(event.id); else { state.open.add(event.id); loadDetail(event.id); }
+      if (isOpen) state.open.delete(event.id); else { state.open.add(event.id); opening = event.id; loadDetail(event.id); }
       renderCalls();
+      opening = null;
     },
   },
     h('span', { class: 'call-when', title: new Date(event.received_at).toLocaleString() },
@@ -566,7 +675,7 @@ function callItem(event) {
       h('span', { class: 'call-meta' }, `${event.is_test ? 'Test call, ' : ''}${event.method}, ${size(event.body_size)}`)),
     h('span', { class: 'chips' }, chips),
     h('span', { class: 'chev' }, isOpen ? 'Hide' : 'Details'));
-  return h('li', { class: 'call' }, summary, isOpen ? callDetail(event) : null);
+  return h('li', { class: `call${freshCalls.delete(event.id) ? ' fresh' : ''}` }, summary, isOpen ? callDetail(event) : null);
 }
 
 function callDetail(event) {
@@ -607,7 +716,7 @@ function callDetail(event) {
         h('summary', { class: 'muted' }, `Headers and source (${event.source_ip || 'unknown address'})`),
         h('pre', { class: 'payload' }, Object.entries(detail.headers).map(([k, v]) => `${k}: ${v}`).join('\n') || '(none)')));
   }
-  return h('div', { class: 'call-detail' }, deliveries, payload);
+  return h('div', { class: `call-detail${opening === event.id ? ' opening' : ''}` }, deliveries, payload);
 }
 
 function prettify(text, contentType) {
@@ -631,8 +740,18 @@ async function loadDetail(id) {
 let lastSignature = '';
 async function refresh(force = false) {
   if (!state.hubId) return;
+  const asked = `${state.hubId} ${state.filter}`;
   try {
     const [detail, log] = await Promise.all([api('GET', `/api/hubs/${state.hubId}`), api('GET', eventsPath())]);
+    if (asked !== `${state.hubId} ${state.filter}`) return; // the link or the filter changed while this was loading
+    // Calls that turned up since the last look. Only a call that has just arrived sends a pulse.
+    const arrived = seen ? log.events.filter((e) => !seen.has(e.id)) : [];
+    seen = new Set(log.events.map((e) => e.id));
+    for (const e of arrived) freshCalls.add(e.id);
+    const justNow = arrived.filter((e) => Date.now() - e.received_at < 20000);
+    const announce = () => {
+      if (justNow.length && state.filter === 'all') pulse(new Set(justNow.flatMap((e) => e.deliveries.map((d) => d.destination_id))));
+    };
     const sameRows = detail.destinations.length === state.rows.length && detail.destinations.every((d, i) => d.id === state.rows[i].id);
     state.stats = detail.stats;
     state.events = log.events;
@@ -640,7 +759,7 @@ async function refresh(force = false) {
       // Rows changed somewhere else. Redraw, unless someone is typing in a row right now.
       state.rows = detail.destinations;
       state.hub = detail.hub;
-      if (!document.activeElement || !document.activeElement.closest('.fan')) return renderHub();
+      if (!document.activeElement || !document.activeElement.closest('.fan')) { renderHub(); return announce(); }
     } else {
       detail.destinations.forEach((d, i) => { state.rows[i].last = d.last; });
     }
@@ -651,9 +770,10 @@ async function refresh(force = false) {
       lastSignature = signature;
       renderLive();
     }
+    announce();
   } catch { /* shown on the next action */ }
 }
-const soon = () => { refresh(true); setTimeout(() => refresh(true), 1500); setTimeout(() => refresh(true), 4000); };
+const soon = () => { refresh(true); setTimeout(refresh, 1500); setTimeout(refresh, 4000); };
 
 function startPolling() {
   stopPolling();
