@@ -18,10 +18,6 @@ const STATIC_FILES = {
   '/fonts/inter.woff2': ['fonts/inter.woff2', 'font/woff2'],
   '/fonts/plex-mono.woff2': ['fonts/plex-mono.woff2', 'font/woff2'],
   '/brand/nextgen-wordmark.svg': ['brand/nextgen-wordmark.svg', 'image/svg+xml'],
-  '/demo': ['demo/index.html', 'text/html; charset=utf-8'],
-  '/demo/': ['demo/index.html', 'text/html; charset=utf-8'],
-  '/demo/demo.css': ['demo/demo.css', 'text/css; charset=utf-8'],
-  '/demo/demo.js': ['demo/demo.js', 'application/javascript; charset=utf-8'],
   '/brand/nextgen-monogram.svg': ['brand/nextgen-monogram.svg', 'image/svg+xml'],
 };
 // Keep in step with the "headers" block in vercel.json.
