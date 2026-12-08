@@ -116,6 +116,7 @@ alter table "${s}".destinations add column if not exists alerted smallint not nu
 alter table "${s}".destinations add column if not exists paused_reason text;
 alter table "${s}".destinations add column if not exists paused_at bigint;
 create index if not exists deliveries_destination_idx on "${s}".deliveries (destination_id, updated_at);
+alter table "${s}".events add column if not exists label text;
 `;
 }
 
@@ -213,7 +214,7 @@ export async function openPostgres(config) {
     // Create the tables on first use, and add what later versions need. One cheap lookup on later starts.
     const { present, current } = await first(
       `select to_regclass($1::text) is not null as present,
-              exists (select 1 from information_schema.columns where table_schema = $2 and table_name = 'destinations' and column_name = 'paused_at') as current`,
+              exists (select 1 from information_schema.columns where table_schema = $2 and table_name = 'events' and column_name = 'label') as current`,
       [`"${schema}".login_attempts`, schema],
     );
     if (!present) await run(schemaSql(schema));
@@ -300,14 +301,14 @@ export async function openPostgres(config) {
     },
 
     // The call and one delivery per row are written by a single statement, so they are saved together or not at all.
-    async recordEvent({ hubId, method, query, headers, body, contentType, sourceIp, isTest, destinations }) {
+    async recordEvent({ hubId, method, query, headers, body, contentType, sourceIp, isTest, label, destinations }) {
       const eventId = newId();
       const ts = now();
       const payload = body && body.length ? body : null;
       await run(`
         with e as (
-          insert into ${T.events} (id, hub_id, method, query, headers, body, body_size, content_type, source_ip, is_test, received_at)
-          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::bigint)
+          insert into ${T.events} (id, hub_id, method, query, headers, body, body_size, content_type, source_ip, is_test, received_at, label)
+          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::bigint, $16)
           returning id
         )
         insert into ${T.deliveries}
@@ -317,6 +318,7 @@ export async function openPostgres(config) {
       [
         eventId, hubId, method, query, JSON.stringify(headers), payload, body ? body.length : 0, contentType, sourceIp, isTest ? 1 : 0, ts,
         destinations.map(() => newId()), destinations.map((d) => d.id), destinations.map((d) => d.label), destinations.map((d) => d.url),
+        label || null,
       ]);
       return eventId;
     },
@@ -333,7 +335,7 @@ export async function openPostgres(config) {
     },
     getEvent: (id) => first(`select * from ${T.events} where id = $1`, [id]),
     listEvents: (hubId, limit) => rows(`
-      select id, hub_id, method, query, body_size, content_type, source_ip, is_test, received_at
+      select id, hub_id, method, query, body_size, content_type, source_ip, is_test, received_at, label
       from ${T.events} where hub_id = $1 order by received_at desc limit $2`, [hubId, limit]),
     pruneEventsBefore: (ts) => changed(`delete from ${T.events} where received_at < $1`, [ts]),
     async pruneLoginAttempts() {
@@ -385,7 +387,7 @@ export async function openPostgres(config) {
       `update ${T.deliveries} set status = 'pending', next_attempt_at = $1 where status = 'sending' and updated_at <= $2`, [now(), cutoff]),
 
     lastPerDestination: (hubId) => rows(`
-      select d.destination_id, d.status, d.status_code, d.error, d.attempts, d.updated_at
+      select d.destination_id, d.status, d.status_code, d.error, d.attempts, d.updated_at, d.response_snippet
       from ${T.deliveries} d
       where d.destination_id in (select id from ${T.destinations} where hub_id = $1)
         and d.updated_at = (select max(x.updated_at) from ${T.deliveries} x where x.destination_id = d.destination_id)`, [hubId]),

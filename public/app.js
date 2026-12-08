@@ -131,7 +131,14 @@ function statusKind(status) {
   return 'none';
 }
 
+// A delivered call can carry the company's own word on whether it set anything off there.
+const tripped = (d) => d.status === 'delivered' && d.acted === true;
+const ignored = (d) => d.status === 'delivered' && d.acted === false;
+const kindOf = (d) => (ignored(d) ? 'bad' : statusKind(d.status));
+
 function statusText(d) {
+  if (tripped(d)) return 'Triggered';
+  if (ignored(d)) return 'Not triggered';
   if (d.status === 'delivered') return 'Delivered';
   if (d.status === 'failed') return 'Failed';
   if (d.status === 'cancelled') return 'Skipped';
@@ -344,7 +351,7 @@ function linkTabs() {
 
 function renderHub() {
   const hub = state.hub;
-  ui = { health: new Map() };
+  ui = { health: new Map(), cards: new Map() };
   // The title sequence plays on the first draw only; every later draw is instant.
   root.classList.toggle('intro', !opened);
   root.classList.toggle('cut', opened && cutNext);
@@ -446,7 +453,7 @@ function renderHub() {
       card,
       h('h2', { class: 'sr' }, 'Where each call goes'),
       fan,
-      h('p', { class: 'hint' }, ui.rowsMeta, ' A new row starts receiving calls as soon as it is added. Use Test on a row to check it by itself, without calling the others.'),
+      h('p', { class: 'hint' }, ui.rowsMeta, ' A row with a green edge got the last call it was sent. A red edge means it did not, or it said the call set nothing off. A new row starts receiving calls as soon as it is added. Use Test on a row to check it by itself, without calling the others.'),
       h('div', { class: 'sec-head' }, h('h2', {}, 'Activity')),
       ui.stats,
       h('div', { class: 'sec-head' }, h('h2', {}, 'Recent calls'), seg),
@@ -626,11 +633,21 @@ function progressOf(call) {
       label: `${what} received. Passing it on: ${delivered.length} of ${rows(all.length)} delivered`,
     };
   }
-  if (delivered.length === all.length) return { settled: true, good: true, mode: 'done', pct: 100, step: 4, label: `${what} delivered to ${all.length === 1 ? names(all) : `all ${all.length} rows`}` };
+  const quiet = delivered.filter(ignored);
+  const fired = delivered.filter(tripped);
+  if (delivered.length === all.length) {
+    const where = all.length === 1 ? names(all) : `all ${all.length} rows`;
+    if (quiet.length) {
+      const why = quiet.length === 1 && quiet[0].reason ? ` (${quiet[0].reason})` : '';
+      return { settled: true, good: false, mode: 'part', pct: 100, step: 4, label: `${what} delivered to ${where}. ${names(quiet)} did not act on it${why}.` };
+    }
+    return { settled: true, good: true, mode: 'done', pct: 100, step: 4, label: `${what} delivered to ${where}${fired.length ? `. ${names(fired)} acted on it` : ''}` };
+  }
   const trouble = [
     retrying.length ? `${names(retrying)} will be tried again.` : '',
     stopped.length ? `${names(stopped)} did not get it.` : '',
     held.length ? `${names(held)} ${held.length === 1 ? 'is' : 'are'} paused, so ${held.length === 1 ? 'its copy is' : 'their copies are'} held until you resume.` : '',
+    quiet.length ? `${names(quiet)} got it but did not act on it.` : '',
   ].filter(Boolean).join(' ');
   return { settled: true, good: false, mode: stopped.length ? 'bad' : 'part', pct: 100, step: 3, label: `${what} delivered to ${delivered.length} of ${rows(all.length)}. ${trouble}` };
 }
@@ -698,10 +715,12 @@ function renderLive() {
 
   for (const r of state.rows) {
     const pill = healthPill(r);
-    const says = `${pill.className} ${r.last ? r.last.status : ''}`;
+    const says = `${pill.className} ${r.last ? `${r.last.status} ${r.last.acted}` : ''}`;
     if (lastHealth.has(r.id) && lastHealth.get(r.id) !== says) pill.classList.add('changed');
     lastHealth.set(r.id, says);
     ui.health.get(r.id)?.replaceChildren(pill);
+    const card = ui.cards.get(r.id);
+    if (card) paintRowTone(card, r);
   }
   renderStart();
   renderCalls();
@@ -798,14 +817,31 @@ async function sendTest(path = `/api/hubs/${state.hubId}/test`, label = 'Sending
 
 // --- rows --------------------------------------------------------------------------
 
+// The colour a whole row takes from the last call it was sent: got it, did not get it, or still being sent.
+function rowTone(r) {
+  if (r.paused) return 'missed';
+  if (!r.enabled || !r.last) return '';
+  if (ignored(r.last)) return 'missed';
+  if (r.last.status === 'delivered') return 'got';
+  if (r.last.status === 'failed' || r.last.status === 'held') return 'missed';
+  if (r.last.status === 'pending' || r.last.status === 'sending') return 'trying';
+  return '';
+}
+function paintRowTone(card, r) {
+  const tone = rowTone(r);
+  for (const name of ['got', 'missed', 'trying']) card.classList.toggle(name, name === tone);
+}
+
 function healthPill(r) {
   if (r.paused) return h('span', { class: 'pill bad', title: 'OneHook paused this row because it kept failing' }, h('i'), 'Paused, not answering');
   if (!r.enabled) return h('span', { class: 'pill none' }, 'Off');
   const last = r.last;
   if (!last) return h('span', { class: 'pill none' }, 'No calls yet');
   const kind = statusKind(last.status);
+  if (ignored(last)) return h('span', { class: 'pill bad', title: last.reason || 'It accepted the last call and said it did nothing with it' }, h('i'), `Not triggered ${ago(last.at)}`);
   let text = 'Skipped';
-  if (last.status === 'delivered') text = `Delivered ${ago(last.at)}`;
+  if (tripped(last)) text = `Triggered ${ago(last.at)}`;
+  else if (last.status === 'delivered') text = `Delivered ${ago(last.at)}`;
   else if (last.status === 'failed') text = `Failed${last.status_code ? ` (${last.status_code})` : ''} ${ago(last.at)}`;
   else if (last.status === 'pending' || last.status === 'sending') text = last.attempts ? 'Retrying' : 'Sending';
   return h('span', { class: `pill ${kind}`, title: last.error || '' }, kind === 'none' ? null : h('i'), text);
@@ -833,6 +869,8 @@ function rowCard(r, number) {
   };
 
   const card = h('div', { class: `row${r.enabled ? '' : ' off'}${r.paused ? ' paused' : ''}` });
+  paintRowTone(card, r);
+  ui.cards.set(r.id, card);
   const health = h('div', { class: 'health' }, healthPill(r));
   ui.health.set(r.id, health);
   const name = r.label || `row ${number}`;
@@ -952,7 +990,7 @@ function renderCalls() {
 function callItem(event) {
   const isOpen = state.open.has(event.id);
   const chips = event.deliveries.length
-    ? event.deliveries.map((d) => h('span', { class: `pill ${statusKind(d.status)}`, title: d.error || '' }, `${d.label || 'Unnamed row'}: ${statusText(d)}`))
+    ? event.deliveries.map((d) => h('span', { class: `pill ${kindOf(d)}`, title: d.error || d.reason || '' }, `${d.label || 'Unnamed row'}: ${statusText(d)}`))
     : [h('span', { class: 'pill none' }, 'No rows were on')];
   const summary = h('button', {
     class: 'call-summary', type: 'button', 'aria-expanded': String(isOpen),
@@ -964,6 +1002,7 @@ function callItem(event) {
   },
     h('span', { class: 'call-when', title: new Date(event.received_at).toLocaleString() },
       cap(ago(event.received_at)),
+      event.label ? h('span', { class: 'call-kind' }, event.label) : null,
       h('span', { class: 'call-meta' }, `${event.is_test ? 'Test call, ' : ''}${event.method}, ${size(event.body_size)}`)),
     h('span', { class: 'chips' }, chips),
     h('span', { class: 'chev' }, isOpen ? 'Hide' : 'Details'));
@@ -975,7 +1014,7 @@ function callDetail(event) {
   const deliveries = event.deliveries.map((d) => h('div', { class: 'delivery' },
     h('div', { class: 'delivery-head' },
       h('strong', {}, d.label || 'Unnamed row'),
-      h('span', { class: `pill ${statusKind(d.status)}` }, statusText(d)),
+      h('span', { class: `pill ${kindOf(d)}` }, statusText(d)),
       d.status === 'failed' || d.status === 'cancelled' || d.status === 'delivered'
         ? h('button', {
             class: 'btn small', type: 'button',
@@ -985,6 +1024,8 @@ function callDetail(event) {
           }, 'Send again')
         : null),
     d.status === 'held' ? h('div', { class: 'muted' }, 'This row is paused. Its copy is kept and goes out when you resume the row.') : null,
+    tripped(d) ? h('div', { class: 'muted' }, `It accepted the call and said it acted on it${d.reason ? `: ${d.reason}` : '.'}`) : null,
+    ignored(d) ? h('div', { class: 'delivery-error' }, `It accepted the call and said it did nothing with it${d.reason ? `: ${d.reason}` : '.'}`) : null,
     h('div', { class: 'delivery-url' }, d.url),
     d.error ? h('div', { class: 'delivery-error' }, d.error) : null,
     h('div', { class: 'muted' },

@@ -104,6 +104,30 @@ export async function createApp(config, hooks = {}) {
     url: a.url, alert_after: a.alertAfter, pause_after: a.pauseAfter,
     pause_min_minutes: Math.round((config.pauseMinFailingMs || 0) / 60_000),
   });
+  // What kind of call this is, when its JSON body says so: Housecall Pro and most senders put it in "event".
+  const labelOf = (body, contentType) => {
+    if (!body || body.length === 0 || body.length > 262_144) return '';
+    if (!/json/i.test(contentType || '') && body[0] !== 0x7b) return '';
+    try {
+      const data = JSON.parse(body.toString('utf8'));
+      const name = data && typeof data === 'object' ? (data.event ?? data.event_type ?? data.type ?? data.topic) : '';
+      return typeof name === 'string' ? name.trim().slice(0, 80) : '';
+    } catch { return ''; }
+  };
+  // A company can say in its reply whether the call set anything off, with a JSON field "acted": true or false
+  // and an optional "reason". Without one, all OneHook knows is that the call was accepted.
+  const verdictOf = (status, snippet) => {
+    if (status !== 'delivered' || !snippet) return { acted: null, reason: '' };
+    try {
+      const data = JSON.parse(snippet);
+      if (data && typeof data === 'object' && typeof data.acted === 'boolean') {
+        const said = data.acted ? data.did : data.reason;
+        return { acted: data.acted, reason: typeof said === 'string' ? said.slice(0, 200) : '' };
+      }
+    } catch { /* not JSON, or cut short: fall through */ }
+    const found = /"acted"\s*:\s*(true|false)/.exec(snippet);
+    return found ? { acted: found[1] === 'true', reason: '' } : { acted: null, reason: '' };
+  };
   const deliveryView = (d) => ({
     id: d.id,
     destination_id: d.destination_id,
@@ -114,6 +138,7 @@ export async function createApp(config, hooks = {}) {
     status_code: d.status_code,
     error: d.error,
     response_snippet: d.response_snippet,
+    ...verdictOf(d.status, d.response_snippet),
     duration_ms: d.duration_ms,
     next_attempt_at: d.next_attempt_at,
     updated_at: d.updated_at,
@@ -126,6 +151,7 @@ export async function createApp(config, hooks = {}) {
     content_type: e.content_type,
     source_ip: e.source_ip,
     is_test: !!e.is_test,
+    label: e.label || '',
     received_at: e.received_at,
     deliveries: deliveries.map(deliveryView),
   });
@@ -146,6 +172,7 @@ export async function createApp(config, hooks = {}) {
       contentType: String(headers['content-type'] || ''),
       sourceIp,
       isTest,
+      label: labelOf(body, headers['content-type']),
       destinations,
     });
     // The sender gets its answer now; delivery carries on behind it.
@@ -329,7 +356,7 @@ export async function createApp(config, hooks = {}) {
             return {
               ...destinationView(d),
               resendable: resendable.get(d.id) || 0,
-              last: h ? { status: h.status, status_code: h.status_code, error: h.error, attempts: h.attempts, at: h.updated_at } : null,
+              last: h ? { status: h.status, status_code: h.status_code, error: h.error, attempts: h.attempts, at: h.updated_at, ...verdictOf(h.status, h.response_snippet) } : null,
             };
           }),
           // Last 24 hours, plus what the getting-started checklist needs.

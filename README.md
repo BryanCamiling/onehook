@@ -136,6 +136,12 @@ Details:
 
 These are for the people who run OneHook, not for the companies on the rows.
 
+### Seeing at a glance which rows got a call
+
+Each row takes a colour from the last call it was sent: a green edge if the company accepted it, a red edge if it did not (it failed, or the row is paused and the call is held), and a sand edge while it is still being sent or retried. Green means the company answered with a 2xx. By itself that does not say what the company's system then did with the call.
+
+A company can say so in its reply. If the reply is JSON with `"acted": true` or `"acted": false` (and an optional `"did"` or `"reason"`), OneHook shows **Triggered** in green or **Not triggered** in red for that row, with the reason. An n8n workflow can do this with a Respond to Webhook node placed right after the step that decides whether the call is one it handles. When the body of a call names its event (`"event": "estimate.completed"`), the call log shows that name too.
+
 ### Alerts when a row stops answering
 
 Open **Alerts** in the top bar and paste in one address. When a row fails 3 times in a row, OneHook posts a message there. It posts again if the row is paused, and again when the row is answering. The message is JSON with a `text` field, so a Slack incoming webhook takes it as it is. An n8n, Make or Zapier webhook can read the other fields (`kind`, `link`, `row`, `failures`, `last_error`) and send an email or a text instead.

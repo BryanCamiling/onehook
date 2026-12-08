@@ -914,6 +914,50 @@ test('postgres: everything moves to a database of its own, and the copy can be r
   }
 });
 
+test('a call shows what kind it is, and a company can say whether it acted on it', async () => {
+  // Answers like an n8n workflow that only starts on one kind of event.
+  const picky = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      let event = '';
+      try { event = JSON.parse(Buffer.concat(chunks).toString('utf8')).event || ''; } catch { /* not JSON */ }
+      const reply = event === 'estimate.completed'
+        ? { acted: true, did: 'estimate run started' }
+        : { acted: false, reason: `This workflow does not start on ${event || 'this call'}` };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(reply));
+    });
+  });
+  await new Promise((resolve) => picky.listen(0, '127.0.0.1', resolve));
+  receivers.push({ close: () => picky.close() });
+  const plain = await receiver();
+  const { data: { hub } } = await ctx.api('POST', '/api/hubs', { name: 'Verdicts' });
+  await ctx.api('POST', `/api/hubs/${hub.id}/destinations`, { label: 'Workflow', url: `http://127.0.0.1:${picky.address().port}/hook` });
+  await ctx.api('POST', `/api/hubs/${hub.id}/destinations`, { label: 'Plain', url: plain.url });
+  const send = (body, type = 'application/json') => fetch(hub.url, { method: 'POST', headers: { 'content-type': type }, body });
+
+  await send('{"event":"estimate.updated","estimate":{"id":"x"}}');
+  await ctx.app.relay.idle();
+  let detail = (await ctx.api('GET', `/api/hubs/${hub.id}`)).data;
+  const last = (label) => detail.destinations.find((d) => d.label === label).last;
+  assert.deepEqual([last('Workflow').status, last('Workflow').acted, last('Workflow').reason], ['delivered', false, 'This workflow does not start on estimate.updated']);
+  assert.deepEqual([last('Plain').status, last('Plain').acted], ['delivered', null], 'a reply that says nothing leaves it at delivered');
+
+  await send('{"event":"estimate.completed","estimate":{"id":"x"}}');
+  await send('not json at all', 'text/plain');
+  await ctx.app.relay.idle();
+  const log = (await ctx.api('GET', `/api/hubs/${hub.id}/events`)).data.events;
+  assert.deepEqual(log.map((e) => e.label).reverse(), ['estimate.updated', 'estimate.completed', '']);
+  const completed = log.find((e) => e.label === 'estimate.completed').deliveries.find((d) => d.label === 'Workflow');
+  assert.deepEqual([completed.status, completed.acted, completed.reason], ['delivered', true, 'estimate run started']);
+  // Being told "nothing to do" is not a failure: it is not a problem, it is not retried and it does not count against the row.
+  assert.equal((await ctx.api('GET', `/api/hubs/${hub.id}/events?filter=problems`)).data.events.length, 0);
+  detail = (await ctx.api('GET', `/api/hubs/${hub.id}`)).data;
+  assert.equal(detail.destinations.find((d) => d.label === 'Workflow').fail_streak, 0);
+  assert.equal(detail.stats.failed, 0);
+});
+
 test('address, URL and routing helpers', () => {
   for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', '::', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1', '::ffff:7f00:1']) {
     assert.equal(isPrivateAddress(ip), true, ip);

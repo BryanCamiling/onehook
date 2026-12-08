@@ -267,6 +267,11 @@ details.menu .pop.form .btn { width: auto; justify-content: center; }
 .row-note { grid-column: 2 / -1; font-size: 13px; margin-top: -2px; }
 .row-note.error { color: var(--bad); }
 /* A row OneHook paused because it kept failing: what is waiting for it, and the way back. */
+/* A row wears the result of the last call it was sent: sage if it got it, terracotta if it did not, sand while it is on its way. */
+.row.got { box-shadow: inset 4px 0 0 var(--ok); border-color: rgba(155, 180, 127, 0.45); background-image: linear-gradient(90deg, rgba(155, 180, 127, 0.11), rgba(155, 180, 127, 0) 38%); }
+.row.missed { box-shadow: inset 4px 0 0 var(--bad); border-color: rgba(217, 128, 95, 0.55); background-image: linear-gradient(90deg, rgba(217, 128, 95, 0.13), rgba(217, 128, 95, 0) 38%); }
+.row.trying { box-shadow: inset 4px 0 0 var(--wait); border-color: rgba(216, 188, 122, 0.45); }
+.row.got, .row.missed, .row.trying { transition: border-color 0.4s, box-shadow 0.4s, background 0.4s; }
 .row.paused { border-color: rgba(217, 128, 95, 0.5); }
 .row-hold { grid-column: 2 / -1; display: flex; gap: 8px 16px; align-items: center; justify-content: space-between; flex-wrap: wrap; font-size: 13px; font-weight: 400; color: var(--ink2); border-top: 1px solid rgba(217, 128, 95, 0.28); padding-top: 9px; margin-top: 1px; }
 .row-note.saved { color: var(--ok); }
@@ -297,6 +302,7 @@ details.menu .pop.form .btn { width: auto; justify-content: center; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chev { font-family: var(--disp); font-size: 10.5px; letter-spacing: 0.2em; text-transform: uppercase; color: var(--mute); }
 .call-summary:hover .chev { color: var(--bone); }
+.call-kind { display: block; font: 12px/1.5 var(--mono); color: var(--ink2); overflow-wrap: anywhere; }
 .call-detail { padding: 2px 0 20px; display: grid; gap: 10px; }
 .call-detail.opening { animation: unfold 0.3s var(--ease); }
 .delivery { background: var(--slate); border: 1px solid var(--hair); border-radius: 3px; padding: 12px 14px; display: grid; gap: 4px; }

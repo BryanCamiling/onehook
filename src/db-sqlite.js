@@ -88,6 +88,8 @@ const ADDED_COLUMNS = [
   ['destinations', 'alerted', 'INTEGER NOT NULL DEFAULT 0'],
   ['destinations', 'paused_reason', 'TEXT'],
   ['destinations', 'paused_at', 'INTEGER'],
+  // What kind of call it was, when the body says so (Housecall Pro's "event", for example).
+  ['events', 'label', 'TEXT'],
 ];
 
 export function openSqlite(config) {
@@ -138,10 +140,10 @@ export function openSqlite(config) {
     pauseDestination: q('UPDATE destinations SET enabled = 0, paused_reason = ?, paused_at = ? WHERE id = ? AND enabled = 1'),
     deleteDestination: q('DELETE FROM destinations WHERE id = ?'),
 
-    insertEvent: q(`INSERT INTO events (id, hub_id, method, query, headers, body, body_size, content_type, source_ip, is_test, received_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+    insertEvent: q(`INSERT INTO events (id, hub_id, method, query, headers, body, body_size, content_type, source_ip, is_test, received_at, label)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
     getEvent: q('SELECT * FROM events WHERE id = ?'),
-    listEvents: q(`SELECT id, hub_id, method, query, body_size, content_type, source_ip, is_test, received_at
+    listEvents: q(`SELECT id, hub_id, method, query, body_size, content_type, source_ip, is_test, received_at, label
       FROM events WHERE hub_id = ? ORDER BY received_at DESC LIMIT ?`),
     pruneEvents: q('DELETE FROM events WHERE received_at < ?'),
     pruneLogins: q('DELETE FROM login_attempts WHERE reset_at < ?'),
@@ -166,7 +168,7 @@ export function openSqlite(config) {
       GROUP BY d.destination_id`),
     recoverStale: q(`UPDATE deliveries SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND updated_at <= ?`),
 
-    lastPerDestination: q(`SELECT d.destination_id, d.status, d.status_code, d.error, d.attempts, d.updated_at
+    lastPerDestination: q(`SELECT d.destination_id, d.status, d.status_code, d.error, d.attempts, d.updated_at, d.response_snippet
       FROM deliveries d
       WHERE d.destination_id IN (SELECT id FROM destinations WHERE hub_id = ?)
         AND d.updated_at = (SELECT MAX(x.updated_at) FROM deliveries x WHERE x.destination_id = d.destination_id)`),
@@ -262,14 +264,14 @@ export function openSqlite(config) {
     deleteDestination: (id) => void stmts.deleteDestination.run(id),
 
     // Stores the incoming call and one pending delivery per destination, atomically.
-    recordEvent({ hubId, method, query, headers, body, contentType, sourceIp, isTest, destinations }) {
+    recordEvent({ hubId, method, query, headers, body, contentType, sourceIp, isTest, label, destinations }) {
       const eventId = newId();
       const t = now();
       transaction(() => {
         stmts.insertEvent.run(
           eventId, hubId, method, query, JSON.stringify(headers),
           body && body.length ? body : null, body ? body.length : 0,
-          contentType, sourceIp, isTest ? 1 : 0, t,
+          contentType, sourceIp, isTest ? 1 : 0, t, label || null,
         );
         for (const d of destinations) {
           stmts.insertDelivery.run(newId(), eventId, d.id, d.label, d.url, t, t, t);
