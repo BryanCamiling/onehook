@@ -2,7 +2,7 @@
 
 One universal webhook link that passes every call on to many company webhooks. Open source, built by [Creative ISAAC](https://creativeisaac.co).
 
-This build wears the NextGen Partners brand, with "Powered by Creative ISAAC" in the footer. See [Branding](#branding) to dress it for someone else.
+This build wears the NextGen Partners brand. See [Branding](#branding) to dress it for someone else.
 
 You have a system that can only send a webhook to one URL, and three companies who each need to receive it. Put each company's webhook URL in a row. OneHook gives you one link. Anything sent to that link is delivered, unchanged, to every row.
 
@@ -199,7 +199,7 @@ test/                 end-to-end tests
 
 The dashboard's look lives in three places, all under `public/`:
 
-- `app.js`: the `BRAND` block at the top holds the product name, the client name, the two logo paths and the "Powered by" credit.
+- `app.js`: the `BRAND` block at the top holds the product name, the client name and the two logo paths.
 - `brand/`: the client's wordmark (top bar and sign-in page) and monogram (footer).
 - `styles.css`: the colours and typefaces are the variables at the top of the file.
 

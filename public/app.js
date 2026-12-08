@@ -7,8 +7,6 @@ const BRAND = {
   client: 'NextGen Partners',
   wordmark: '/brand/nextgen-wordmark.svg',
   monogram: '/brand/nextgen-monogram.svg',
-  poweredBy: 'Creative ISAAC',
-  poweredByUrl: 'https://creativeisaac.co',
 };
 const calm = window.matchMedia('(prefers-reduced-motion: reduce)');
 const root = document.getElementById('app');
@@ -58,13 +56,6 @@ function h(tag, props = {}, ...children) {
     el.append(child.nodeType ? child : document.createTextNode(String(child)));
   }
   return el;
-}
-
-// The Creative ISAAC mark: two strands crossing into a node.
-function ciMark() {
-  const box = document.createElement('span');
-  box.innerHTML = '<svg viewBox="0 0 340 200" aria-hidden="true"><path d="M32 23 C112 23 150 167 230 167" fill="none" stroke="currentColor" stroke-width="36" stroke-linecap="round"/><path d="M32 167 C112 167 150 23 230 23" fill="none" stroke="#C8A96A" stroke-width="36" stroke-linecap="round"/><circle cx="286" cy="96" r="43" fill="#DCC28A"/></svg>';
-  return box.firstChild;
 }
 
 class SignedOut extends Error {}
@@ -178,13 +169,9 @@ const brand = () => h('a', { class: 'brand', href: '/' },
   h('img', { src: BRAND.wordmark, alt: BRAND.client, width: 190, height: 38 }),
   h('span', {}, BRAND.product));
 
-const powered = () => h('a', { class: 'powered', href: BRAND.poweredByUrl, target: '_blank', rel: 'noopener' },
-  h('span', {}, 'Powered by'), ciMark(), h('b', {}, BRAND.poweredBy));
-
 const footer = () => h('footer', { class: 'foot' },
   h('img', { src: BRAND.monogram, alt: '', width: 46, height: 20 }),
-  h('span', {}, `${BRAND.product} for ${BRAND.client}`),
-  powered());
+  h('span', {}, `${BRAND.product} for ${BRAND.client}`));
 
 // The picture on the sign-in page: one line in, a row for each company, and the call going out to all of them.
 function signalMap() {
@@ -214,8 +201,8 @@ function gate(form) {
         h('h1', {}, ['One link in.', 'Every company', 'gets the call.'].map((line) => h('span', { class: 'ln' }, h('span', {}, `${line} `)))),
         h('p', { class: 'lede' }, `Put each company’s webhook in a row. ${BRAND.product} gives you one link, and passes every call on to all of them, unchanged.`),
         signalMap()),
-      h('div', {}, powered())),
-    h('main', { class: 'right', id: 'main' }, h('div', { class: 'panel' }, form, h('div', { class: 'by-m' }, powered())))));
+      h('div')), // keeps the headline in the middle of the panel
+    h('main', { class: 'right', id: 'main' }, h('div', { class: 'panel' }, form))));
 }
 
 function renderSignIn() {
