@@ -195,6 +195,10 @@ public/               the dashboard (plain HTML, CSS and JavaScript)
 test/                 end-to-end tests
 ```
 
+## Demo page
+
+`/demo` is a public page that needs no sign-in. It walks through one call: a status bar follows it to each company, a switch simulates one company being down, and every trigger is kept in a history list in the visitor's browser. Its calls are simulated and it never touches the real links or the database. Delete `public/demo` to remove it.
+
 ## Branding
 
 The dashboard's look lives in three places, all under `public/`:
